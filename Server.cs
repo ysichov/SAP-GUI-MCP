@@ -339,7 +339,7 @@ partial class Server
                     int observed = (int)state["REVISION"];
                     if (observed == revision+1)
                     {
-                        if (action == "F8" && !args.ContainsKey("in_run")) return new { session = id, state, recording = SaveBlock(id,state) };
+                        if (action == "F8") return new { session = id, state, recording = SaveBlock(id,state) };
                         return new { session = id, state };
                     }
                     if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
