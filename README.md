@@ -32,6 +32,28 @@ VERTEX adds to the server's tools:
 
 If the script has another name in your SAP system, set it in `vertex.chat.sapGuiMcpScript`.
 
+## Quick start: Claude Code
+
+VERTEX is needed only to open the recorded runs. Claude Code runs the reports, records them and reads the recordings without it.
+
+Do steps 1-3 of "Once" above, then register the server for all your projects:
+
+```powershell
+claude mcp add --scope user sap-gui -- C:\soft\GitHub\SAP-GUI-MCP\sap-gui-mcp.exe
+```
+
+If the script has another name in your SAP system:
+
+```powershell
+claude mcp add --scope user sap-gui --env SMD_MCP_SCRIPT=Z_MY_SCRIPT -- C:\soft\GitHub\SAP-GUI-MCP\sap-gui-mcp.exe
+```
+
+Check it with `claude mcp get sap-gui`, then start a new Claude Code session: an open one does not get the tools.
+
+Log on in SAP GUI, leave one window free and ask, for example: "Run the CLEAN and MULTI scenarios of ZVERTEX_DEBUG_LAB in SAP GUI and explain why the totals differ".
+
+The report really runs, including its database changes. Do not auto-approve `sap_run_report`, `sap_press`, `sap_fill`, `sap_transaction` and `smd_step`.
+
 ## Use it in another MCP client
 
 ```json
