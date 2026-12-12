@@ -23,6 +23,14 @@ The user chooses the start and end of the investigation. Capture the intervening
 
 - [ ] Keep stepping, temporary breakpoints and RUN_TO available when the recording lacks evidence. State what is missing before requesting another run. Offline queries must never advance SAP execution.
 
+## Found in use (2026-12-12)
+
+- [ ] No F4: `sap_press` accepts only Enter, Back, Execute and Cancel, so search help cannot be opened. In PA30 the workaround was to enter `=N.*` in the personnel number field.
+- [ ] One call failed with "The object invoked has disconnected from its clients"; the next call worked. Possible cause, not confirmed: it overlapped a `sap_sessions` call from a second server process on the same SAP GUI.
+- [ ] `sap_press` on something that closes its own window reports a failure although the press worked. "System > Close GUI Window" returned "The control could not be found by id". "Continue (F8)" in the debugger's "Query After Command 'Continue'" dialog got no answer from the server at all, two times out of two. Cause not investigated.
+- [ ] `sap_sessions` gives a busy window the position of its connection in the list instead of the connection number: a window of connection 1 was shown as `"connection": 0, "busy": true`.
+- [ ] `test.ps1` fails in a console with code page 65001: the first request is answered with "Parse error", probably because of a BOM before it. It passes with code page 866. Builds before the tree tools behave the same.
+
 ## Acceptance test — ZVERTEX_DEBUG_LAB
 
 - [ ] Record CLEAN and PIPELINE once each from line 11 to the breakpoint at line 17, without intermediate breakpoints. Close SAP GUI and restart MCP.

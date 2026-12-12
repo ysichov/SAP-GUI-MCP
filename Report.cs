@@ -206,6 +206,15 @@ partial class Server
         return shown;
     }
 
+    // Input fields and lists that are controls of their own, such as the object name above the tree of SE80. They have no screen name.
+    static Field ControlField(object item, string kind)
+    {
+        string id = ReadText(item, "Id");
+        return new Field { Id = id, Name = Local(id), Type = kind, Label = kind == "Inputfield" ? ReadText(item, "PromptText") : "", Value = ReadText(item, "Text").TrimEnd(),
+            // SAP pairs the keys of such a list with the wrong texts, so an option cannot be chosen safely.
+            Changeable = kind == "Inputfield" && ReadText(item, "Changeable") == "True" };
+    }
+
     static List<object> InputFields(object session)
     {
         return Described(Fields(session).Where(f => f.Changeable));
@@ -214,6 +223,8 @@ partial class Server
     static void Fill(object session, Map values)
     {
         var fields = Fields(session);
+        if (values.Keys.Any(k => k.StartsWith("wnd[", StringComparison.Ordinal)))
+            fields.AddRange(Walk(Com(session, "ActiveWindow")).Where(i => ReadText(i, "Type") == "GuiShell" && ReadText(i, "SubType") == "Inputfield").Select(i => ControlField(i, "Inputfield")));
         var chosen = new List<KeyValuePair<Field, object>>();
         // Everything is checked before anything is written: an ignored name would run another case than the requested one.
         foreach (var pair in values)
@@ -236,6 +247,7 @@ partial class Server
             if (pair.Key.Type == "RadioButton") Com(item, "Select");
             else if (pair.Key.Type == "CheckBox") Put(item, "Selected", Truthy(pair.Value));
             else if (pair.Key.Type == "ComboBox") Put(item, "Key", pair.Key.Keys[text.Trim()]);
+            else if (pair.Key.Type == "Inputfield") Put(item, "Text", text);
             else
             {
                 int limit = Int(Com(item, "MaxLength"));
@@ -323,11 +335,15 @@ partial class Server
         var buttons = new List<object>();
         var tabs = new List<object>();
         var grids = new List<object>();
+        var trees = new List<object>();
+        var fields = Fields(session);
         foreach (object item in Walk(window))
         {
             string type = ReadText(item, "Type"), id = Local(ReadText(item, "Id"));
             if (type == "GuiTab") tabs.Add(new { id, text = ReadText(item, "Text").Trim() });
             if (type == "GuiShell" && ReadText(item, "SubType") == "GridView") grids.Add(new { id, rows = Int(Com(item, "RowCount")), columns = ((IEnumerable)Com(item, "ColumnOrder")).Cast<object>().Select(Convert.ToString).ToList() });
+            if (type == "GuiShell" && ReadText(item, "SubType") == "Tree") trees.Add(new { id, nodes = NodeKeys(item).Count });
+            if (type == "GuiShell" && (ReadText(item, "SubType") == "Inputfield" || ReadText(item, "SubType") == "ComboBox")) fields.Add(ControlField(item, ReadText(item, "SubType")));
             if (type != "GuiButton" || ReadText(item, "Changeable") != "True") continue;
             buttons.Add(new { id, text = ReadText(item, "Text").Trim(), tooltip = ReadText(item, "Tooltip").Trim() });
         }
@@ -335,10 +351,11 @@ partial class Server
             { "system", ReadText(info, "SystemName") }, { "client", ReadText(info, "Client") }, { "transaction", ReadText(info, "Transaction") },
             { "program", ReadText(info, "Program") }, { "screen", ReadText(info, "ScreenNumber") }, { "title", ReadText(window, "Text") },
             { "dialog", ReadText(window, "Type") == "GuiModalWindow" }, { "message", Message(session) },
-            { "fields", Described(Fields(session)) }, { "buttons", buttons }, { "text", OutputText(session) }
+            { "fields", Described(fields) }, { "buttons", buttons }, { "text", OutputText(session) }
         };
         if (tabs.Count > 0) screen["tabs"] = tabs;
         if (grids.Count > 0) screen["grids"] = grids;
+        if (trees.Count > 0) screen["trees"] = trees;
         if (menus)
         {
             var entries = new List<object>();
@@ -385,6 +402,63 @@ partial class Server
         return grid;
     }
 
+    static object Tree(object session, Map args)
+    {
+        object tree = Find(session, Str(args, "tree"));
+        if (tree == null || ReadText(tree, "SubType") != "Tree") throw new Exception("tree is the id of a tree from sap_screen.");
+        return tree;
+    }
+
+    // The loaded nodes in the order SAP GUI shows them.
+    static List<string> NodeKeys(object tree) { return ((IEnumerable)Com(tree, "GetAllNodeKeys")).Cast<object>().Select(Convert.ToString).ToList(); }
+
+    // SAP pads the keys with blanks and takes them only so. The tools show them without.
+    static string NodeKey(object tree, string node)
+    {
+        string key = NodeKeys(tree).FirstOrDefault(k => k.Trim() == node.Trim());
+        if (key == null) throw new Exception("The tree has no loaded node " + node + ". Take a key from sap_tree.");
+        return key;
+    }
+
+    static string NodeItem(object tree, string key, string item)
+    {
+        try { return Convert.ToString(Com(tree, "GetItemText", key, item)).Trim(); }
+        catch (Exception) { return ""; }
+    }
+
+    // A folder loads its nodes from SAP when it is expanded for the first time.
+    static object TreeNodes(string window, object session, Map args)
+    {
+        object tree = Tree(session, args);
+        string node = Str(args, "node"), key = node == "" ? null : NodeKey(tree, node);
+        int from = Index(args, "from_row", 1), limit = Index(args, "limit", 100);
+        if (from < 1 || limit < 1 || limit > 500) throw new Exception("from_row starts at 1 and limit is 1 to 500.");
+        if (key != null && (bool)Com(tree, "IsFolderExpandable", key) && !(bool)Com(tree, "IsFolderExpanded", key))
+        {
+            RoundTrip(window, s => Com(Tree(s, args), "ExpandNode", key), "Expanding the node");
+            tree = Tree(Com(App(), "FindById", window), args);
+        }
+        var keys = NodeKeys(tree);
+        if (key != null)
+        {
+            int level = Int(Com(tree, "GetHierarchyLevel", key));
+            keys = keys.SkipWhile(k => k != key).Skip(1).TakeWhile(k => Int(Com(tree, "GetHierarchyLevel", k)) > level).ToList();
+        }
+        // 0 is a simple tree, 1 a list tree whose items are numbered, 2 a tree with named columns.
+        int type = Int(Com(tree, "GetTreeType"));
+        var columns = type == 2 ? ((IEnumerable)Com(tree, "GetColumnNames")).Cast<object>().Select(Convert.ToString).ToList() : new List<string>();
+        var nodes = new List<object>();
+        foreach (string k in keys.Skip(from - 1).Take(limit))
+        {
+            var items = type == 1 ? Enumerable.Range(1, Int(Com(tree, "GetListTreeNodeItemCount", k))).Select(i => NodeItem(tree, k, i.ToString(CultureInfo.InvariantCulture))) : columns.Skip(1).Select(c => NodeItem(tree, k, c));
+            var shown = new Map { { "key", k.Trim() }, { "level", Int(Com(tree, "GetHierarchyLevel", k)) },
+                { "text", String.Join(" | ", new[] { type == 1 ? "" : Convert.ToString(Com(tree, "GetNodeTextByKey", k)).Trim() }.Concat(items).Where(t => t != "")) } };
+            if ((bool)Com(tree, "IsFolderExpandable", k)) shown["expanded"] = (bool)Com(tree, "IsFolderExpanded", k);
+            nodes.Add(shown);
+        }
+        return new { node_count = keys.Count, from_row = from, nodes };
+    }
+
     static object ScreenTool(string name, Map args)
     {
         string id;
@@ -396,6 +470,16 @@ partial class Server
             Fill(session, (Map)values);
         }
         if (name == "sap_grid") return GridRows(session, args);
+        if (name == "sap_tree") return TreeNodes(id, session, args);
+        if (name == "sap_open_node")
+        {
+            string key = NodeKey(Tree(session, args), Str(args, "node"));
+            RoundTrip(id, s => {
+                object tree = Tree(s, args);
+                Com(tree, "SelectNode", key);
+                Com(tree, "DoubleClickNode", key);
+            }, "Opening the node");
+        }
         if (name == "sap_open_row")
         {
             object grid = Grid(session, args);
@@ -425,6 +509,7 @@ partial class Server
                 {
                     object target = Com(s, "FindById", button);
                     string type = ReadText(target, "Type");
+                    if (type == "GuiShell" && ReadText(target, "SubType") == "Inputfield") { Com(target, "Submit"); return; }
                     if (type != "GuiButton" && type != "GuiTab" && type != "GuiMenu") throw new Exception(button + " is not a button, a tab or a menu entry.");
                     Com(target, type == "GuiButton" ? "Press" : "Select");
                 }
@@ -1076,7 +1161,7 @@ partial class Server
                 { "include", Prop("string", "Include name as smd_history shows it.") },
                 { "from_line", new { type = "integer", minimum = 1 } }, { "to_line", new { type = "integer", minimum = 1 } } }, "run_id", "include") },
         new { name = "sap_sessions", description = "List the open SAP GUI windows with system, client, user and transaction.", inputSchema = Schema(new Map()) },
-        new { name = "sap_screen", description = "Read the current screen of a SAP GUI window: fields, buttons, tabs, message, list or grid text.",
+        new { name = "sap_screen", description = "Read the current screen of a SAP GUI window: fields, buttons, tabs, trees, message, list or grid text.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "menus", Prop("boolean", "true also lists the menu entries.") } }, "connection", "session") },
         new { name = "sap_grid", description = "Read rows of an ALV grid on the current screen, all columns or the named ones.",
@@ -1086,13 +1171,20 @@ partial class Server
         new { name = "sap_open_row", description = "Double-click a row of an ALV grid and return the next screen.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp }, { "grid", Prop("string", "Grid id from sap_screen.") },
                 { "row", new { type = "integer", minimum = 1 } }, { "column", Prop("string", "Column to double-click; the first one by default.") } }, "connection", "session", "grid", "row") },
+        new { name = "sap_tree", description = "Read the nodes of a tree on the current screen in the order shown. Without node: the nodes loaded so far. With node: the nodes below it; a collapsed folder is expanded first.",
+            inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp }, { "tree", Prop("string", "Tree id from sap_screen.") },
+                { "node", Prop("string", "Key of a node from sap_tree.") },
+                { "from_row", new { type = "integer", minimum = 1 } }, { "limit", new { type = "integer", minimum = 1, maximum = 500, description = "Nodes to return, 100 by default." } } }, "connection", "session", "tree") },
+        new { name = "sap_open_node", description = "Double-click a node of a tree and return the next screen.",
+            inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp }, { "tree", Prop("string", "Tree id from sap_screen.") },
+                { "node", Prop("string", "Key of a node from sap_tree.") } }, "connection", "session", "tree", "node") },
         new { name = "sap_fill", description = "Fill fields of the current screen by name and return the screen. Saves nothing.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "values", new { type = "object", additionalProperties = true, description = "Field name to value, or field id to value where sap_screen shows an id. Choose a radio button or tick a box with \"X\"; a list takes the key of an option." } } }, "connection", "session", "values") },
         new { name = "sap_press", description = "Press a key or a button of the current screen, open a tab or choose a menu entry, and return the next screen.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "key", new { type = "integer", @enum = new[] { 0, 3, 8, 12 }, description = "0 Enter, 3 Back, 8 Execute, 12 Cancel." } },
-                { "button", Prop("string", "Id of a button, tab or menu entry from sap_screen.") } }, "connection", "session") },
+                { "button", Prop("string", "Id of a button, tab or menu entry from sap_screen. The id of an Inputfield submits what sap_fill entered there.") } }, "connection", "session") },
         new { name = "sap_transaction", description = "Start a transaction in a SAP GUI window, leaving what is open there. Unsaved input in that window is lost.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp }, { "code", Prop("string", "Transaction code.") } }, "connection", "session", "code") }
     };
@@ -1103,6 +1195,7 @@ partial class Server
         { "smd_source", new[] { "run_id", "include", "from_line", "to_line" } },
         { "sap_sessions", new string[0] }, { "sap_screen", new[] { "connection", "session", "menus" } },
         { "sap_grid", new[] { "connection", "session", "grid", "columns", "from_row", "limit" } }, { "sap_open_row", new[] { "connection", "session", "grid", "row", "column" } },
+        { "sap_tree", new[] { "connection", "session", "tree", "node", "from_row", "limit" } }, { "sap_open_node", new[] { "connection", "session", "tree", "node" } },
         { "sap_fill", new[] { "connection", "session", "values" } }, { "sap_press", new[] { "connection", "session", "key", "button" } },
         { "sap_transaction", new[] { "connection", "session", "code" } }
     };

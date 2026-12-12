@@ -15,5 +15,5 @@ $requests = @(
 )
 $r = @($requests | & "$Executable" | ForEach-Object { $_ | ConvertFrom-Json })
 $names = @($r[1].result.tools | ForEach-Object { $_.name }) -join ","
-if ($r.Count -ne 10 -or $names -ne "sap_run_report,smd_history,smd_source,sap_sessions,sap_screen,sap_grid,sap_open_row,sap_fill,sap_press,sap_transaction,smd_discover,smd_state,smd_step,smd_start" -or $r[0].result.serverInfo.name -ne "sap-gui" -or !$r[2].result.isError -or $r[3].id -ne 4 -or $r[4].error.code -ne -32602 -or $r[5].error.code -ne -32602 -or $r[6].error.code -ne -32602 -or $r[7].error.code -ne -32602 -or !$r[8].result.isError -or !$r[9].result.isError) { throw "Smoke test failed" }
+if ($r.Count -ne 10 -or $names -ne "sap_run_report,smd_history,smd_source,sap_sessions,sap_screen,sap_grid,sap_open_row,sap_tree,sap_open_node,sap_fill,sap_press,sap_transaction,smd_discover,smd_state,smd_step,smd_start" -or $r[0].result.serverInfo.name -ne "sap-gui" -or !$r[2].result.isError -or $r[3].id -ne 4 -or $r[4].error.code -ne -32602 -or $r[5].error.code -ne -32602 -or $r[6].error.code -ne -32602 -or $r[7].error.code -ne -32602 -or !$r[8].result.isError -or !$r[9].result.isError) { throw "Smoke test failed" }
 "Smoke test passed"

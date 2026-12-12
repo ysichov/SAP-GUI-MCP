@@ -106,6 +106,8 @@ Example smd_step arguments (replace indices, revision and target with current va
 - `sap_fill` takes fields by name. In a table, where every row has the same names, it takes the id `sap_screen` shows. Choose a radio button or tick a box with `"X"`; a list takes the key of one of its options.
 - `sap_press` takes Enter, Back, Execute or Cancel as `key`, or the id of a button, tab or menu entry as `button`. It can press Save.
 - `sap_grid` reads the rows of an ALV grid, all columns or the named ones. `sap_open_row` double-clicks a row.
+- `sap_tree` reads the nodes of a tree, such as the object list of SE80. Given a `node`, it expands the folder and returns the nodes below it. `sap_open_node` double-clicks a node.
+- The object name above the tree of SE80 is a field of type `Inputfield`: fill it by its id, then give the same id to `sap_press` as `button`. The object type next to it is read-only; choose it in SAP GUI.
 
 Tables show the rows on screen; they cannot be scrolled.
 

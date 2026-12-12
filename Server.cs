@@ -74,13 +74,25 @@ partial class Server
         object field = Named(dialog,"TPDA_SCRIPT_KEY-SCRIPTNAME","GuiCTextField");
         field.GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,field,new object[]{ScriptName});
         Com(Com(session,"FindById","wnd[1]/tbar[0]/btn[0]"),"Press");
-        if (Loaded(session) != ScriptName) throw new Exception("Script " + ScriptName + " not loaded.");
+        // SAP says in a dialog of its own that the script does not exist.
+        if ((string)Com(Com(session,"ActiveWindow"),"Type") == "GuiModalWindow" || Loaded(session) != ScriptName) throw new Exception(NotLoaded(session));
         object direct = Named(ScriptTab(session),"RADIO_DIRECT","GuiRadioButton");
         if (!(bool)Com(direct,"Selected")) Com(direct,"Select");
         object start = Named(ScriptTab(session),"BUT_START","GuiButton");
         if (Loaded(session) != ScriptName || !(bool)Com(Named(ScriptTab(session),"RADIO_DIRECT","GuiRadioButton"),"Selected")
             || (string)Com(start,"IconName") != "B_EXEC") throw new Exception("Script not ready.");
         Com(start,"Press");
+    }
+
+    static string NotLoaded(object session)
+    {
+        string said = "";
+        foreach (Field field in Fields(session))
+            if (field.Name.StartsWith("MESSTXT", StringComparison.Ordinal)) said = (said + " " + field.Value).Trim();
+        return "SAP did not load the debugger script " + ScriptName + (said == "" ? "." : ": " + said + ".")
+            + " Recording and debugging need it. If it is not in this SAP system yet, save it there: https://github.com/ysichov/Smart-Debugger#set-up."
+            + " If it is saved under another name, set that name in the environment variable SMD_MCP_SCRIPT of this server, or in VERTEX in the setting vertex.chat.sapGuiMcpScript."
+            + " The program is still stopped in the debugger: close the dialogs and finish it in SAP GUI.";
     }
 
     static object Attach(object session, string id, Map args)
