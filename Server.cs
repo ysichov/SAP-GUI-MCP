@@ -101,6 +101,58 @@ class Server
         throw new Exception("No MCP snapshot yet. Check SAP and read smd_state before retrying.");
     }
 
+    static string ReadText(object item, string property)
+    {
+        try { return Convert.ToString(Com(item, property)); }
+        catch (Exception) { return ""; }
+    }
+
+    static object Discover()
+    {
+        object app = Com(Marshal.BindToMoniker("SAPGUI"), "GetScriptingEngine");
+        var debuggers = new List<object>();
+        var skipped = new List<string>();
+        object connections = Com(app, "Connections");
+        int connectionCount = Convert.ToInt32(Com(connections, "Count"));
+        for (int c = 0; c < connectionCount; c++)
+        {
+            object sessions;
+            int count;
+            try
+            {
+                sessions = Com(Com(connections, "Item", c), "Sessions");
+                count = Convert.ToInt32(Com(sessions, "Count"));
+            }
+            catch (Exception) { skipped.Add("Connection " + c + " unavailable"); continue; }
+
+            for (int s = 0; s < count; s++)
+            {
+                string id = String.Format("/app/con[{0}]/ses[{1}]", c, s);
+                try
+                {
+                    object session = Com(sessions, "Item", s);
+                    if ((bool)Com(session, "Busy")) { skipped.Add(id + " busy"); continue; }
+                    object window = Com(session, "FindById", "wnd[0]");
+                    if (Com(session, "FindById", "wnd[0]/usr", false) == null) continue;
+                    try { ScriptTab(session); }
+                    catch (Exception) { continue; }
+                    // Collection positions may differ from the IDs after a session closes.
+                    id = ReadText(session, "Id");
+                    var match = System.Text.RegularExpressions.Regex.Match(id, @"/con\[(\d+)\]/ses\[(\d+)\]$");
+                    if (!match.Success) { skipped.Add("Unrecognized debugger session ID"); continue; }
+                    object info = Com(session, "Info");
+                    debuggers.Add(new {
+                        connection = Int32.Parse(match.Groups[1].Value), session = Int32.Parse(match.Groups[2].Value),
+                        id, system = ReadText(info, "SystemName"), client = ReadText(info, "Client"),
+                        title = ReadText(window, "Text")
+                    });
+                }
+                catch (Exception) { skipped.Add(id + " unavailable"); }
+            }
+        }
+        return new { debuggers, skipped };
+    }
+
     static object Snapshot(Map args, string action, bool start)
     {
         string id = String.Format("/app/con[{0}]/ses[{1}]", Index(args,"connection",0), Index(args,"session",1));
@@ -217,6 +269,21 @@ class Server
             return path;
         }
 
+        static bool DebuggerClosed(object session, string previousTitle)
+        {
+            try
+            {
+                if ((bool)Com(session,"Busy") || String.IsNullOrWhiteSpace(previousTitle)) return false;
+                object window = Com(session,"ActiveWindow");
+                if (ReadText(window,"Type") != "GuiMainWindow") return false;
+                string title = ReadText(window,"Text");
+                if (String.IsNullOrWhiteSpace(title) || title == previousTitle) return false;
+                try { ScriptTab(session); return false; }
+                catch (Exception) { return true; }
+            }
+            catch (Exception) { return false; }
+        }
+
         public object Execute(object session, string id, Map args, string action)
         {
             if (Edits.Count != 2) throw new Exception("Expected request and snapshot TextEdit controls");
@@ -242,19 +309,29 @@ class Server
                 Edits[0].GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,Edits[0],new object[]{payload});
                 if (((string)Com(Edits[0],"Text")).Trim() != payload) throw new Exception("Target write failed");
             }
-            Com(Com(session,"FindById",barId),"PressButton",action);
-            for (int i=0; i<50; i++)
+            string title = ReadText(Com(session,"ActiveWindow"),"Text");
+            try
             {
-                // SAP may recreate the controls during the round trip.
-                state = Read(session,outputId,barId);
-                int observed = (int)state["REVISION"];
-                if (observed == revision+1)
+                Com(Com(session,"FindById",barId),"PressButton",action);
+                for (int i=0; i<50; i++)
                 {
-                    if (action == "F8") return new { session = id, state, recording = SaveBlock(id,state) };
-                    return new { session = id, state };
+                    // SAP may recreate the controls during the round trip.
+                    state = Read(session,outputId,barId);
+                    int observed = (int)state["REVISION"];
+                    if (observed == revision+1)
+                    {
+                        if (action == "F8") return new { session = id, state, recording = SaveBlock(id,state) };
+                        return new { session = id, state };
+                    }
+                    if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
+                    System.Threading.Thread.Sleep(100);
                 }
-                if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
-                System.Threading.Thread.Sleep(100);
+            }
+            catch (Exception)
+            {
+                if (!DebuggerClosed(session,title)) throw;
+                return new { session = id, status = "debugger_closed", final_snapshot_available = false,
+                    last_observed_state = state };
             }
             throw new Exception("No new revision. Check smd_state before retrying.");
         }
@@ -275,6 +352,9 @@ class Server
             case "ping": return new {};
             case "tools/list":
                 return new { tools = new object[] { new {
+                    name = "smd_discover", description = "Find open ABAP Debugger sessions without starting a script or stepping. Use the returned connection and session for smd_start, smd_state and smd_step.",
+                    inputSchema = new { type = "object", additionalProperties = false, properties = new {} }
+                }, new {
                     name = "smd_state", description = "Read Smart Debugger stack in SAP GUI for Windows. Zero-based connection and session.",
                     inputSchema = new { type = "object", additionalProperties = false, properties = new {
                         connection = new { type = "integer", minimum = 0, @default = 0 },
@@ -295,6 +375,14 @@ class Server
                     }}
                 }}};
             case "tools/call":
+                if ((string)p["name"] == "smd_discover")
+                {
+                    object supplied;
+                    if (p.TryGetValue("arguments", out supplied) && (!(supplied is Map) || ((Map)supplied).Count != 0))
+                        throw new ArgumentException("Discovery takes no arguments");
+                    try { return Content(Json.Serialize(Discover()), false); }
+                    catch (Exception e) { return Content("Could not discover SAP GUI debuggers. " + e.GetBaseException().Message, true); }
+                }
                 bool step = (string)p["name"] == "smd_step";
                 bool start = (string)p["name"] == "smd_start";
                 if (!start && !step && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
