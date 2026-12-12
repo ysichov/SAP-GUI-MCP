@@ -6,14 +6,29 @@ Build with ./build.ps1 on 64-bit Windows with .NET Framework 4.8. Run ./test.ps1
 
 Enable SAP GUI Scripting. SAP GUI and the server must run in the same desktop session. Recording and debugging need the Z_SMART_DEBUGGER_MCP script of the [Smart-Debugger](https://github.com/ysichov/Smart-Debugger) repository in the SAP system; its README describes [how to get it there](https://github.com/ysichov/Smart-Debugger#set-up). Use a trusted client. State may include ABAP code and variable values. Stepping executes application code, including any side effects.
 
-## Use it in VERTEX
+## Quick start: an AI agent in VERTEX
 
-[VERTEX](https://marketplace.visualstudio.com/items?itemName=YuriiSychov.vertex-abap) starts the server itself; no MCP configuration is needed.
+[VERTEX](https://marketplace.visualstudio.com/items?itemName=YuriiSychov.vertex-abap) for VS Code starts the server itself; no MCP configuration is needed.
 
-1. In the VS Code settings, set `vertex.chat.sapGuiMcpPath` to the full path of `sap-gui-mcp.exe`.
-2. Log on in SAP GUI.
-3. In the VERTEX chat, choose **MCP GUI** in the SAP tools list.
-4. Ask for what you need, for example: "Run ZVERTEX_DEBUG_LAB with P_MULTI and explain the total".
+Once:
+
+1. Clone this repository and build `sap-gui-mcp.exe` in its folder:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\build.ps1
+   ```
+
+2. Save the debugger script in the SAP system: stop any program in the ABAP debugger, open the `Script` tab, paste [`z_smd_mcp_standalone.prog.abap`](https://github.com/ysichov/Smart-Debugger/blob/master/src/z_smd_mcp_standalone.prog.abap) and press **Save script**, in the database, under the name `Z_SMART_DEBUGGER_MCP`. Only recording and debugging need it.
+3. Allow SAP GUI Scripting on both sides: the profile parameter `sapgui/user_scripting` = `TRUE` in the SAP system, and **Enable scripting** in the SAP GUI options. Log on in SAP GUI.
+4. Install VERTEX in VS Code and choose a provider and model in **LLM Providers**. In the VS Code settings, set `vertex.chat.sapGuiMcpPath` to the full path of `sap-gui-mcp.exe`.
+
+Each time:
+
+1. In the VERTEX chat, choose **MCP GUI** in the list of MCP servers. Leave one SAP GUI window of the system free.
+2. Ask about a report of yours, for example: "Run all scenarios of ZMY_REPORT and find out why the totals differ".
+3. Read the answer and click a step it cites: the recorded run opens there in VERTEX Smart Debugger.
+
+The report really runs, including its database changes.
 
 VERTEX adds to the server's tools:
 
