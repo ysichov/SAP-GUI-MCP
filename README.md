@@ -2,7 +2,7 @@
 
 Windows stdio MCP server for SAP GUI: it runs ABAP reports, records them with Smart Debugger and operates SAP screens. Use it from the [VERTEX](https://github.com/ysichov/VERTEX) chat in VS Code, or from any MCP client such as Claude Code or Codex.
 
-Build with ./build.ps1 on 64-bit Windows with .NET Framework 4.8. Run ./test.ps1 offline.
+The ready [`sap-gui-mcp.exe`](https://github.com/ysichov/SAP-GUI-MCP/raw/main/sap-gui-mcp.exe) is in this repository. It needs 64-bit Windows with .NET Framework 4.8. After changing the sources, rebuild it with ./build.ps1 and run ./test.ps1 offline.
 
 Enable SAP GUI Scripting. SAP GUI and the server must run in the same desktop session. Recording and debugging need the Z_SMART_DEBUGGER_MCP script of the [Smart-Debugger](https://github.com/ysichov/Smart-Debugger) repository in the SAP system; its README describes [how to get it there](https://github.com/ysichov/Smart-Debugger#set-up). Use a trusted client. State may include ABAP code and variable values. Stepping executes application code, including any side effects.
 
@@ -12,12 +12,7 @@ Enable SAP GUI Scripting. SAP GUI and the server must run in the same desktop se
 
 Once:
 
-1. Clone this repository and build `sap-gui-mcp.exe` in its folder:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\build.ps1
-   ```
-
+1. Download [`sap-gui-mcp.exe`](https://github.com/ysichov/SAP-GUI-MCP/raw/main/sap-gui-mcp.exe), or clone this repository: the file is in its folder.
 2. Save the debugger script in the SAP system: stop any program in the ABAP debugger, open the `Script` tab, paste [`z_smd_mcp_standalone.prog.abap`](https://github.com/ysichov/Smart-Debugger/blob/master/src/z_smd_mcp_standalone.prog.abap) and press **Save script**, in the database, under the name `Z_SMART_DEBUGGER_MCP`. Only recording and debugging need it.
 3. Allow SAP GUI Scripting on both sides: the profile parameter `sapgui/user_scripting` = `TRUE` in the SAP system, and **Enable scripting** in the SAP GUI options. Log on in SAP GUI.
 4. Install VERTEX in VS Code and choose a provider and model in **LLM Providers**. In the VS Code settings, set `vertex.chat.sapGuiMcpPath` to the full path of `sap-gui-mcp.exe`.
