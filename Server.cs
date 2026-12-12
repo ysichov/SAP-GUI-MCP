@@ -5,7 +5,7 @@ using System.Text;
 using System.Web.Script.Serialization;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
-class Server
+partial class Server
 {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static readonly string[] Columns = { "STEP", "STACKLEVEL", "LINE", "EVENTTYPE", "EVENTNAME", "PROGRAM", "INCLUDE" };
@@ -26,7 +26,14 @@ class Server
             null, target, args);
     }
 
-    const string ScriptName = "Z_SMART_DEBUGGER_MCP";
+    // The name the script is saved under in the SAP database.
+    static readonly string ScriptName = ReadScriptName();
+
+    static string ReadScriptName()
+    {
+        string name = (Environment.GetEnvironmentVariable("SMD_MCP_SCRIPT") ?? "").Trim().ToUpperInvariant();
+        return name == "" ? "Z_SMART_DEBUGGER_MCP" : name;
+    }
 
     static object Named(object parent, string name, string type)
     {
@@ -67,7 +74,7 @@ class Server
         object field = Named(dialog,"TPDA_SCRIPT_KEY-SCRIPTNAME","GuiCTextField");
         field.GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,field,new object[]{ScriptName});
         Com(Com(session,"FindById","wnd[1]/tbar[0]/btn[0]"),"Press");
-        if (Loaded(session) != ScriptName) throw new Exception("Script not loaded.");
+        if (Loaded(session) != ScriptName) throw new Exception("Script " + ScriptName + " not loaded.");
         object direct = Named(ScriptTab(session),"RADIO_DIRECT","GuiRadioButton");
         if (!(bool)Com(direct,"Selected")) Com(direct,"Select");
         object start = Named(ScriptTab(session),"BUT_START","GuiButton");
@@ -167,7 +174,7 @@ class Server
         var panel = new Panel();
         Visit(Com(session,"FindById","wnd[0]/shellcont"), frames, ref toolbar, panel);
         if (panel.Bar != null) return panel.Execute(session, id, args, action);
-        if (action != null) throw new Exception("Requires Z_SMART_DEBUGGER_MCP");
+        if (action != null) throw new Exception("Requires " + ScriptName);
         if (!toolbar || frames.Count == 0) throw new Exception("No Smart Debugger stack in " + id);
         return new { session = id, stack = frames };
     }
@@ -213,7 +220,7 @@ class Server
 
         // MCP_PAGE rotates the immutable UTF-8 buffer without advancing ABAP.
         // The first page seen after a reconnect can be any page in the cycle.
-        static Map Assemble(string raw, Func<string> next)
+        public static Map Assemble(string raw, Func<string> next, string protocol = "smd-mcp/1")
         {
             var state = Json.DeserializeObject(raw.Trim()) as Map;
             if (state == null) throw new Exception("Missing MCP snapshot");
@@ -240,7 +247,7 @@ class Server
                 state = Json.DeserializeObject(new UTF8Encoding(false,true).GetString(bytes)) as Map;
                 if (state == null || (int)state["REVISION"] != revision) throw new Exception("Snapshot revision mismatch");
             }
-            if ((string)state["PROTOCOL"] != "smd-mcp/1") throw new Exception("Invalid MCP snapshot");
+            if ((string)state["PROTOCOL"] != protocol) throw new Exception("Invalid MCP snapshot");
             return state;
         }
 
@@ -320,7 +327,7 @@ class Server
                     int observed = (int)state["REVISION"];
                     if (observed == revision+1)
                     {
-                        if (action == "F8") return new { session = id, state, recording = SaveBlock(id,state) };
+                        if (action == "F8" && !args.ContainsKey("in_run")) return new { session = id, state, recording = SaveBlock(id,state) };
                         return new { session = id, state };
                     }
                     if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
@@ -351,7 +358,7 @@ class Server
                     serverInfo = new { name = "sap-gui", version = "0.1.0" } };
             case "ping": return new {};
             case "tools/list":
-                return new { tools = new object[] { new {
+                return new { tools = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Concat(ScreenTools, new object[] { new {
                     name = "smd_discover", description = "Find open ABAP Debugger sessions without starting a script or stepping. Use the returned connection and session for smd_start, smd_state and smd_step.",
                     inputSchema = new { type = "object", additionalProperties = false, properties = new {} }
                 }, new {
@@ -361,7 +368,7 @@ class Server
                         session = new { type = "integer", minimum = 0, @default = 1 }
                     }}
                 }, new {
-                    name = "smd_step", description = "Advance Z_SMART_DEBUGGER_MCP. F8 traces one block, saves it locally and stops on volume, limit or breakpoint, FAST continues, RUN_TO requires program, include and line. SMD_MCP_V1 refreshes. Check returned STATUS and actual STACK.",
+                    name = "smd_step", description = "Advance " + ScriptName + ". F8 traces one block, saves it locally and stops on volume, limit or breakpoint, FAST continues, RUN_TO requires program, include and line. SMD_MCP_V1 refreshes. Check returned STATUS and actual STACK.",
                     inputSchema = new { type = "object", additionalProperties = false,
                         required = new[]{"connection","session","revision","action"}, properties = new {
                         connection = new { type="integer", minimum=0 }, session = new { type="integer", minimum=0 },
@@ -369,12 +376,14 @@ class Server
                         program = new { type="string" }, include = new { type="string" }, line = new { type="integer", minimum=1 }
                     }}
                 }, new {
-                    name = "smd_start", description = "Load and start the installed Z_SMART_DEBUGGER_MCP in a paused SAP ABAP Debugger, or read its existing panel. Does not issue a step or continue.",
+                    name = "smd_start", description = "Load and start the installed " + ScriptName + " in a paused SAP ABAP Debugger, or read its existing panel. Does not issue a step or continue.",
                     inputSchema = new { type="object", additionalProperties=false, required=new[]{"connection","session"}, properties=new {
                         connection=new { type="integer", minimum=0 }, session=new { type="integer", minimum=0 }
                     }}
-                }}};
+                }})) };
             case "tools/call":
+                if (ScreenArguments.ContainsKey((string)p["name"]))
+                    return ScreenCall((string)p["name"], p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map());
                 if ((string)p["name"] == "smd_discover")
                 {
                     object supplied;

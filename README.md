@@ -1,12 +1,40 @@
 # SAP-GUI-MCP
 
-Windows stdio MCP prototype. Build with ./build.ps1 on 64-bit Windows with .NET Framework 4.8. Run ./test.ps1 offline.
+Windows stdio MCP server for SAP GUI: it runs ABAP reports, records them with Smart Debugger and operates SAP screens. Use it from the [VERTEX](https://github.com/ysichov/VERTEX) chat in VS Code, or from any MCP client such as Claude Code or Codex.
+
+Build with ./build.ps1 on 64-bit Windows with .NET Framework 4.8. Run ./test.ps1 offline.
+
+Enable SAP GUI Scripting. SAP GUI and the server must run in the same desktop session. Recording and debugging need the Z_SMART_DEBUGGER_MCP script of the [Smart-Debugger](https://github.com/ysichov/Smart-Debugger) repository in the SAP system; its README describes [how to get it there](https://github.com/ysichov/Smart-Debugger#set-up). Use a trusted client. State may include ABAP code and variable values. Stepping executes application code, including any side effects.
+
+## Use it in VERTEX
+
+[VERTEX](https://marketplace.visualstudio.com/items?itemName=YuriiSychov.vertex-abap) starts the server itself; no MCP configuration is needed.
+
+1. In the VS Code settings, set `vertex.chat.sapGuiMcpPath` to the full path of `sap-gui-mcp.exe`.
+2. Log on in SAP GUI.
+3. In the VERTEX chat, choose **MCP GUI** in the SAP tools list.
+4. Ask for what you need, for example: "Run ZVERTEX_DEBUG_LAB with P_MULTI and explain the total".
+
+VERTEX adds to the server's tools:
+
+- Recorded runs open for replay in **SAP & Transpiler Logs**, and a step cited in an answer opens there.
+- When the SAP system is also configured in VERTEX, the code of a run is read through ADT.
+
+If the script has another name in your SAP system, set it in `vertex.chat.sapGuiMcpScript`.
+
+## Use it in another MCP client
 
 ```json
 {"mcpServers":{"sap-gui":{"command":"C:\\soft\\GitHub\\SAP-GUI-MCP\\sap-gui-mcp.exe"}}}
 ```
 
-Enable SAP GUI Scripting. Start the Smart-Debugger repository's Z_SMART_DEBUGGER_MCP script with the installed ZCL_SMD_* classes in the same desktop session. Use a trusted client. State may include ABAP code and variable values. Stepping executes application code, including any side effects.
+If the script has another name in your SAP system, pass it in the environment variable `SMD_MCP_SCRIPT`:
+
+```json
+{"mcpServers":{"sap-gui":{"command":"C:\\soft\\GitHub\\SAP-GUI-MCP\\sap-gui-mcp.exe","env":{"SMD_MCP_SCRIPT":"Z_MY_SCRIPT"}}}}
+```
+
+## Control the debugger
 
 Call smd_state with zero-based connection and session (defaults 0 and 1). The original full window supports stack reads only. The compact panel uses toolbar marker SMD_MCP_V1 and JSON protocol smd-mcp/1. Its first TextEdit accepts a target, the second publishes a snapshot. Use state.REVISION from the latest read.
 
@@ -22,8 +50,35 @@ Example smd_step arguments (replace indices, revision and target with current va
 - FAST uses native Continue without tracing. RUN_TO creates a temporary debugger breakpoint and removes it after Continue returns. If a breakpoint exists at that location, check REASON and use FAST for an active breakpoint. Other breakpoints may stop first. Inspect STACK before continuing. If no breakpoint is hit execution may finish.
 - SMD_MCP_V1 refreshes without stepping. Inspect STATUS and MESSAGE for errors. Never retry a timed-out action without checking SAP. COM may block until the next stop.
 
+## Run a report
+
+`sap_run_report` opens the report from SE38 in a window of its own, fills the selection screen, runs it and records it to the end. Call it with `screen_only` first to read the field names, then once per case:
+
+```json
+{"program":"ZVERTEX_DEBUG_LAB","selection":{"P_MULTI":"X"}}
+```
+
+- Fields left out keep the report's defaults. Choose a radio button or tick a box with `"X"`. A range is `S_DATE-LOW` and `S_DATE-HIGH`. An unknown field is an error and the report does not run.
+- `breakpoints` are lines of the report. They are set in SE38 and removed afterwards; recording starts at the first one reached. Without them it starts at the first statement.
+- `sources` also records every include the run went through, for systems that cannot be read through ADT. Read it with `smd_source`.
+- `status` is `finished`, `selection_error`, `needs_input` (a popup or another screen waits; answer it in SAP GUI), `running` (not finished after 130 seconds) or `window_closed`. Recording stops after 80 seconds and the report then finishes without it: `complete` is false.
+- A report without a selection screen starts at once from SE38 and is not recorded.
+
+`smd_history` reads the run by `run_id`: each stop with the values that differ there and the line that changed them. Filter by `variable`, `object` and `line`. Runs are files under %LOCALAPPDATA%\SAP-GUI-MCP\runs with the same sensitivity as the recordings described above.
+
+## Work with any screen
+
+`sap_sessions` lists the open windows. `sap_transaction`, `sap_screen`, `sap_fill` and `sap_press` operate one of them:
+
+- `sap_screen` returns the fields, buttons, tabs, ALV grids, message and list text. `menus` adds the menu entries.
+- `sap_fill` takes fields by name. In a table, where every row has the same names, it takes the id `sap_screen` shows. Choose a radio button or tick a box with `"X"`; a list takes the key of one of its options.
+- `sap_press` takes Enter, Back, Execute or Cancel as `key`, or the id of a button, tab or menu entry as `button`. It can press Save.
+- `sap_grid` reads the rows of an ALV grid, all columns or the named ones. `sap_open_row` double-clicks a row.
+
+Tables show the rows on screen; they cannot be scrolled.
+
 ## Start the debugger script
 
-Pause the program in the SAP GUI ABAP Debugger. Call `smd_start` with explicit zero-based indices, for example `{"connection":0,"session":1}`. It loads the installed Z_SMART_DEBUGGER_MCP database script in direct mode or returns the existing MCP snapshot. It leaves other scripts and unexpected dialogs for the user. Verify the program and line before stepping.
+Pause the program in the SAP GUI ABAP Debugger. Call `smd_start` with explicit zero-based indices, for example `{"connection":0,"session":1}`. It loads the script from the SAP database, Z_SMART_DEBUGGER_MCP unless `SMD_MCP_SCRIPT` names another, in direct mode or returns the existing MCP snapshot. It leaves other scripts and unexpected dialogs for the user. Verify the program and line before stepping.
 
 Starting the script does not set a breakpoint. For a bounded trace set a source breakpoint first. Without one, F8 Trace may reach program end or a volume or step limit. FAST may run to completion.
