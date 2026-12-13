@@ -395,7 +395,7 @@ partial class Server
                 }})) };
             case "tools/call":
                 if (ScreenArguments.ContainsKey((string)p["name"]))
-                    return ScreenCall((string)p["name"], p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map());
+                    return ScreenCall((string)p["name"], p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map(), p.ContainsKey("_meta") ? p["_meta"] as Map : null);
                 if ((string)p["name"] == "smd_discover")
                 {
                     object supplied;
@@ -454,5 +454,6 @@ partial class Server
             }
             catch (Exception) { Error(id,-32602,"Invalid parameters"); }
         }
+        CloseOwnWindows();
     }
 }

@@ -14,7 +14,7 @@ Once:
 
 1. Download [`sap-gui-mcp.exe`](https://github.com/ysichov/SAP-GUI-MCP/raw/main/sap-gui-mcp.exe), or clone this repository: the file is in its folder.
 2. Save the debugger script in the SAP system: stop any program in the ABAP debugger, open the `Script` tab, paste [`z_smd_mcp_standalone.prog.abap`](https://github.com/ysichov/Smart-Debugger/blob/master/src/z_smd_mcp_standalone.prog.abap) and press **Save script**, in the database, under the name `Z_SMART_DEBUGGER_MCP`. Only recording and debugging need it.
-3. Allow SAP GUI Scripting on both sides: the profile parameter `sapgui/user_scripting` = `TRUE` in the SAP system, and **Enable scripting** in the SAP GUI options. Log on in SAP GUI.
+3. Allow SAP GUI Scripting on both sides: the profile parameter `sapgui/user_scripting` = `TRUE` in the SAP system, and **Enable scripting** under **Options → Accessibility & Scripting → Scripting** in SAP GUI. Ask your SAP Basis team about the profile parameter before setting up the client. Log on in SAP GUI.
 4. Install VERTEX in VS Code and choose a provider and model in **LLM Providers**. In the VS Code settings, set `vertex.chat.sapGuiMcpPath` to the full path of `sap-gui-mcp.exe`.
 
 Each time:
@@ -103,6 +103,8 @@ Example smd_step arguments (replace indices, revision and target with current va
 
 ## Run a report
 
+Clients that request MCP progress receive updates while waiting for the debugger or the next trace block. Each block update includes the number of steps recorded so far.
+
 `sap_run_report` opens the report from SE38 in a window of its own, fills the selection screen, runs it and records it to the end. Call it with `screen_only` first to read the field names, then once per case:
 
 ```json
@@ -112,7 +114,8 @@ Example smd_step arguments (replace indices, revision and target with current va
 - Fields left out keep the report's defaults. Choose a radio button or tick a box with `"X"`. A range is `S_DATE-LOW` and `S_DATE-HIGH`. An unknown field is an error and the report does not run.
 - `breakpoints` are lines of the report. They are set in SE38 and removed afterwards; recording starts at the first one reached. Without them it starts at the first statement.
 - `sources` also records every include the run went through, for systems that cannot be read through ADT. Read it with `smd_source`.
-- `status` is `finished`, `selection_error`, `needs_input` (a popup or another screen waits; answer it in SAP GUI), `running` (not finished after 130 seconds) or `window_closed`. Recording stops after 80 seconds and the report then finishes without it: `complete` is false.
+- `status` is `finished`, `selection_error`, `needs_input` (a popup or another screen waits; answer it in SAP GUI), `running` (no progress for 130 seconds) or `window_closed`. Each debugger block renews the wait. There is no overall recording deadline. If progress stalls, check SAP GUI before retrying. Set your MCP client timeout to cover the expected run. Check `complete` before interpreting missing steps.
+- The window stays open on the first screen of SE38 and serves the next runs; the server closes it when its client ends the session. If the client kills the server instead, close it yourself. If you open something else in it, the next run takes a new window.
 - A report without a selection screen starts at once from SE38 and is not recorded.
 
 `smd_history` reads the run by `run_id`: each stop with the values that differ there and the line that changed them. Filter by `variable`, `object` and `line`. Runs are files under %LOCALAPPDATA%\SAP-GUI-MCP\runs with the same sensitivity as the recordings described above.

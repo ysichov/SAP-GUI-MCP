@@ -14,8 +14,8 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
    filled, run under Z_SMART_DEBUGGER_MCP and recorded to its end. Sources are not read here. */
 partial class Server
 {
-    const int TraceSeconds = 80, RunSeconds = 130, RoundTripSeconds = 30;
-    static readonly Dictionary<int, string> OwnWindows = new Dictionary<int, string>();
+    const int NoProgressSeconds = 130, RoundTripSeconds = 30;
+    static readonly Dictionary<int, Tuple<string, object>> OwnWindows = new Dictionary<int, Tuple<string, object>>();
 
     static object App() { return Com(Marshal.BindToMoniker("SAPGUI"), "GetScriptingEngine"); }
     static object Find(object parent, string id) { return Com(parent, "FindById", id, false); }
@@ -536,18 +536,25 @@ partial class Server
 
     static int Number(string window) { return Int(Regex.Match(window, @"/ses\[(\d+)\]$").Groups[1].Value); }
 
+    const string EditorProgram = "wnd[0]/usr/ctxtRS38M-PROGRAMM";
+
     // Runs happen in one window of their own, so nothing the user has open is left or overwritten.
+    // It stays open between runs: SAP GUI can hang when one window opens while another is still closing.
     static string OwnWindow(int connection)
     {
         object app = App();
         string id;
-        if (OwnWindows.TryGetValue(connection, out id))
+        Tuple<string, object> kept;
+        if (OwnWindows.TryGetValue(connection, out kept))
         {
+            id = kept.Item1;
             object own = Find(app, id);
-            if (own != null)
+            // After a new logon the same number can belong to a window of the user.
+            if (own != null && ReferenceEquals(own, kept.Item2))
             {
                 if (Busy(own)) throw new Exception("The previous report in " + id + " is still running or has stopped in a debugger. Finish it in SAP GUI first.");
-                return id;
+                // Anywhere else the user has taken the window over or still has to answer the last report.
+                if (Find(own, EditorProgram) != null) return id;
             }
             OwnWindows.Remove(connection);
         }
@@ -570,7 +577,8 @@ partial class Server
             if (added.Count > 0)
             {
                 id = WindowId(connection, added[0]);
-                if (!Busy(Find(app, id))) { OwnWindows[connection] = id; return id; }
+                object opened = Find(app, id);
+                if (!Busy(opened)) { OwnWindows[connection] = Tuple.Create(id, opened); return id; }
             }
             Thread.Sleep(100);
         }
@@ -582,7 +590,7 @@ partial class Server
     static void OpenEditorScreen(string window, string program)
     {
         RoundTrip(window, s => Com(s, "StartTransaction", "SE38"), "SE38");
-        object session = Com(App(), "FindById", window), field = Find(session, "wnd[0]/usr/ctxtRS38M-PROGRAMM");
+        object session = Com(App(), "FindById", window), field = Find(session, EditorProgram);
         if (field == null) throw new Exception("SE38 did not open. " + Str(Message(session), "text"));
         Put(field, "Text", program);
     }
@@ -645,7 +653,7 @@ partial class Server
         return (Map)answer.state;
     }
 
-    static object RunReport(Map args)
+    static object RunReport(Map args, Map meta)
     {
         string program = Str(args, "program").Trim().ToUpperInvariant();
         if (!Regex.IsMatch(program, @"^[A-Z0-9_/]{1,40}$")) throw new Exception("program must be the exact name of a report.");
@@ -660,27 +668,45 @@ partial class Server
             throw new Exception("Several SAP systems are open. Call sap_sessions and give connection.");
         string window = OwnWindow(connection);
         object answer;
-        try { answer = InWindow(app, window, connection, program, args, selection, lines, sources); }
+        try { answer = InWindow(app, window, connection, program, args, selection, lines, sources, meta); }
         catch (Exception)
         {
             object failed = Find(app, window);
-            if (failed == null || !Busy(failed)) CloseOwn(app, connection, window);
+            if (failed != null && !Busy(failed)) LeaveReport(app, window);
             throw;
         }
         var run = answer as Map;
         // A report that still runs or waits for an answer keeps its window for the user.
-        if (run == null || Str(run, "status") == "finished" || Str(run, "status") == "selection_error") CloseOwn(app, connection, window);
+        if (run == null || Str(run, "status") == "finished" || Str(run, "status") == "selection_error") LeaveReport(app, window);
         return answer;
     }
 
-    static void CloseOwn(object app, int connection, string window)
+    // Back to the first screen of SE38, where OwnWindow expects the window for the next run.
+    static void LeaveReport(object app, string window)
     {
-        if (Find(app, window) == null) { OwnWindows.Remove(connection); return; }
-        Com(Com(app, "FindById", "/app/con[" + connection + "]"), "CloseSession", window);
-        OwnWindows.Remove(connection);
+        if (Find(app, window) == null) return;
+        // The answer of the run matters more. A window that stays elsewhere is not used again.
+        try { RoundTrip(window, s => Com(s, "StartTransaction", "SE38"), "SE38"); } catch (Exception) { }
     }
 
-    static object InWindow(object app, string window, int connection, string program, Map args, Map selection, List<int> lines, bool sources)
+    // The client has gone. Windows the user works in or a report still runs in stay open.
+    static void CloseOwnWindows()
+    {
+        foreach (var own in OwnWindows)
+        {
+            try
+            {
+                object app = App(), session = Find(app, own.Value.Item1);
+                if (session == null || !ReferenceEquals(session, own.Value.Item2) || Busy(session) || Find(session, EditorProgram) == null) continue;
+                string connection = "/app/con[" + own.Key + "]", window = own.Value.Item1;
+                RoundTrip(connection, c => Com(c, "CloseSession", window), "Closing the window");
+            }
+            // Nobody is left to tell, and SAP GUI may have been closed before.
+            catch (Exception) { }
+        }
+    }
+
+    static object InWindow(object app, string window, int connection, string program, Map args, Map selection, List<int> lines, bool sources, Map meta)
     {
         object given;
         if (args.TryGetValue("screen_only", out given) && (bool)given)
@@ -691,7 +717,7 @@ partial class Server
         }
 
         var own = lines.Count > 0 ? Breakpoints(window, program, lines, true) : new List<int>();
-        try { return Recorded(app, window, connection, program, selection, lines, sources); }
+        try { return Recorded(app, window, connection, program, selection, lines, sources, meta); }
         finally
         {
             object session = Find(app, window);
@@ -699,15 +725,17 @@ partial class Server
         }
     }
 
-    static object Recorded(object app, string window, int connection, string program, Map selection, List<int> lines, bool sources)
+    static object Recorded(object app, string window, int connection, string program, Map selection, List<int> lines, bool sources, Map meta)
     {
-        OpenSelection(window, program);
+        bool waitingForSelection = lines.Count > 0 && selection.Count == 0;
+        if (!waitingForSelection) OpenSelection(window, program);
         object session = Com(app, "FindById", window), info = Com(session, "Info");
-        Fill(session, selection);
+        if (!waitingForSelection) Fill(session, selection);
         var run = new Map {
             { "format", "sap-gui-run/1" }, { "run_id", Guid.NewGuid().ToString() }, { "created", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) },
             { "system", ReadText(info, "SystemName") }, { "client", ReadText(info, "Client") }, { "program", program },
-            { "selection", Fields(session).Where(f => f.Changeable).ToDictionary(f => f.Name, f => f.Value) }
+            { "selection", waitingForSelection ? new Dictionary<string, object>() :
+                Fields(session).Where(f => f.Changeable).ToDictionary(f => f.Name, f => f.Value) }
         };
         if (lines.Count == 0)
             RoundTrip(window, s => {
@@ -716,6 +744,7 @@ partial class Server
             }, "Switching on debugging");
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
+        var progress = System.Diagnostics.Stopwatch.StartNew();
         int ownNumber = Number(window), debugger = -1, revision = 0;
         var before = OpenNumbers(app, connection, ownNumber);
         var recorder = new Recording();
@@ -723,15 +752,33 @@ partial class Server
         string status = null, reason = "", shownText = "";
         bool complete = true, leaving = false;
         Background step = null, press = Act(window, s => Com(Com(s, "FindById", "wnd[0]"), "SendVKey", 8));
-        int idle = 0;
+        int idle = 0, blocks = 0, notification = 0;
+        object token = null;
+        bool reportProgress = meta != null && meta.TryGetValue("progressToken", out token) &&
+            (token is string || token is int || token is long || token is decimal || token is double);
+        var lastNotification = System.Diagnostics.Stopwatch.StartNew();
+        Action<string> notify = message =>
+        {
+            if (!reportProgress) return;
+            Console.WriteLine(Json.Serialize(new {
+                jsonrpc = "2.0", method = "notifications/progress",
+                @params = new { progressToken = token, progress = ++notification, message }
+            }));
+            lastNotification.Restart();
+        };
+        notify("Report started. Waiting for the ABAP debugger.");
 
         while (status == null)
         {
             Thread.Sleep(100);
-            if (watch.Elapsed.TotalSeconds > RunSeconds)
+            if (reportProgress && lastNotification.Elapsed.TotalSeconds >= 10)
+                notify(debugger < 0 ? "Waiting for the ABAP debugger." :
+                    blocks == 0 ? "Waiting for the first trace block." :
+                    "Waiting for the next trace block. Last block received " + (int)progress.Elapsed.TotalSeconds + " seconds ago.");
+            if (progress.Elapsed.TotalSeconds > NoProgressSeconds && (step == null || !step.Done))
             {
                 status = "running"; complete = false;
-                reason = "The report did not finish in " + RunSeconds + " seconds and goes on in SAP GUI.";
+                reason = "No debugger progress for " + NoProgressSeconds + " seconds. Check SAP GUI before continuing.";
                 break;
             }
             if (debugger < 0)
@@ -747,6 +794,8 @@ partial class Server
                 {
                     var start = PanelState(connection, debugger, "START", 0);
                     recorder.Start(start);
+                    notify("ABAP debugger attached. Waiting for the first trace block.");
+                    progress.Restart();
                     revision = Int(start["REVISION"]);
                     step = Step(connection, debugger, "F8", revision);
                     idle = 0;
@@ -759,6 +808,7 @@ partial class Server
                 revision = Int(state["REVISION"]);
                 reason = Str(state, "REASON");
                 recorder.Add(state);
+                notify("Trace block " + (++blocks) + " received. Recorded steps: " + recorder.Steps.Count + ".");
                 idle = 0;
                 if (Str(state, "STATUS") == "ended")
                 {
@@ -770,9 +820,9 @@ partial class Server
                     break;
                 }
                 if (Str(state, "STATUS") != "stopped") throw new Exception("Smart Debugger stopped with an error: " + Str(state, "MESSAGE"));
-                // Out of time: the program finishes untraced instead of staying in the debugger.
-                if (watch.Elapsed.TotalSeconds > TraceSeconds) complete = false;
-                step = Step(connection, debugger, complete ? "F8" : "FAST", revision);
+                // Each completed block renews the wait budget, regardless of total run time.
+                progress.Restart();
+                step = Step(connection, debugger, "F8", revision);
                 continue;
             }
             // While ABAP runs or waits in the debugger the window is busy. Two free looks in a row mean SAP waits for the user.
@@ -787,6 +837,20 @@ partial class Server
             bool dialog = ReadText(Com(session, "ActiveWindow"), "Type") == "GuiModalWindow";
             string shown = ReadText(Com(session, "Info"), "Program");
             bool selecting = !dialog && AtSelection(session, program);
+            if (waitingForSelection && debugger < 0 && step == null)
+            {
+                // The first F8 either opens the selection screen or starts the report directly.
+                if (!press.Done) continue;
+                object ignored = press.Result;
+                waitingForSelection = false;
+                if (selecting)
+                {
+                    run["selection"] = Fields(session).Where(f => f.Changeable).ToDictionary(f => f.Name, f => f.Value);
+                    press = Act(window, s => Com(Com(s, "FindById", "wnd[0]"), "SendVKey", 8));
+                    progress.Restart();
+                    continue;
+                }
+            }
             // SE38 again: the program ended without returning to its selection screen.
             if (selecting || !dialog && shown == "SAPLWBABAP")
             {
@@ -814,6 +878,7 @@ partial class Server
             {
                 output.Append(text);
                 shownText = text;
+                progress.Restart();
                 if (step == null) { status = "finished"; break; }
                 press = Act(window, s => Com(Com(s, "FindById", "wnd[0]"), "SendVKey", 3));
                 leaving = true;
@@ -1200,12 +1265,12 @@ partial class Server
         { "sap_transaction", new[] { "connection", "session", "code" } }
     };
 
-    static object ScreenCall(string name, Map args)
+    static object ScreenCall(string name, Map args, Map meta)
     {
         foreach (string key in args.Keys) if (!ScreenArguments[name].Contains(key)) throw new ArgumentException("Unknown argument");
         try
         {
-            object answer = name == "sap_run_report" ? RunReport(args) : name == "smd_history" ? History(args) : name == "smd_source" ? Source(args)
+            object answer = name == "sap_run_report" ? RunReport(args, meta) : name == "smd_history" ? History(args) : name == "smd_source" ? Source(args)
                 : name == "sap_sessions" ? Sessions() : ScreenTool(name, args);
             return Content(answer as string ?? Json.Serialize(answer), false);
         }
