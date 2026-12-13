@@ -272,19 +272,18 @@ partial class Server
             });
         }
 
-        static string SaveBlock(string id, Map state)
+        static string SaveBlock(string id, Map state, Guid recordingId)
         {
             string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SAP-GUI-MCP","recordings");
             System.IO.Directory.CreateDirectory(dir);
-            string path = System.IO.Path.Combine(dir,DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfff") + "-" + Guid.NewGuid().ToString("N") + ".json");
-            byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(new { session = id, state }));
-            using (var file = new System.IO.FileStream(path+".partial", System.IO.FileMode.CreateNew))
+            string path = System.IO.Path.Combine(dir, recordingId.ToString("D") + ".jsonl");
+            byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(new { session = id, state }) + "\n");
+            using (var file = new System.IO.FileStream(path, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.Read))
             {
                 file.Write(data,0,data.Length);
                 file.Flush(true);
             }
-            System.IO.File.Move(path+".partial",path);
             return path;
         }
 
@@ -317,17 +316,36 @@ partial class Server
                 throw new Exception("Stale snapshot. Read smd_state again.");
             if ((string)state["STATUS"] != "stopped" && action != "SMD_MCP_V1")
                 throw new Exception("Debugger is not stopped");
-            if (action == "RUN_TO")
+            bool hasTarget = args.ContainsKey("program") || args.ContainsKey("include") || args.ContainsKey("line");
+            if (action == "FLOW" && !state.ContainsKey("FLOW_SUPPORTED"))
+                throw new Exception("Update the Smart Debugger script in SAP before recording flow.");
+            if (action == "SET_BREAKPOINT" && !state.ContainsKey("BREAKPOINT_SUPPORTED"))
+                throw new Exception("Update the Smart Debugger script in SAP before setting a breakpoint.");
+            if (action == "RUN_TO" || action == "F8_STEPS" || action == "SET_BREAKPOINT")
             {
-                string program = (string)args["program"], include = (string)args["include"];
-                int line = Index(args,"line",0);
-                if (line < 1 || String.IsNullOrWhiteSpace(program) || String.IsNullOrWhiteSpace(include)
-                    || program.Length > 40 || include.Length > 40) throw new Exception("Invalid target");
-                string payload = Json.Serialize(new { PROGNAME = program, INCLNAME = include, LINE = line });
+                string payload = "";
+                bool stopOnZExit = args.ContainsKey("stop_on_z_exit") && (bool)args["stop_on_z_exit"];
+                bool includeSources = action == "F8_STEPS" && (!args.ContainsKey("include_sources") || (bool)args["include_sources"]);
+                if (stopOnZExit && !state.ContainsKey("Z_EXIT_SUPPORTED"))
+                    throw new Exception("Update the Smart Debugger script in SAP before tracing to the exit from Z code.");
+                if (action == "F8_STEPS" && hasTarget && !state.ContainsKey("TRACE_TARGET_SUPPORTED"))
+                    throw new Exception("Update the Smart Debugger script in SAP before using a trace target.");
+                if (action == "RUN_TO" || action == "SET_BREAKPOINT" || hasTarget)
+                {
+                    if (!args.ContainsKey("program") || !args.ContainsKey("include") || !args.ContainsKey("line"))
+                        throw new ArgumentException("Expected program, include and line together");
+                    string program = (string)args["program"], include = (string)args["include"];
+                    int line = Index(args,"line",0);
+                    if (line < 1 || String.IsNullOrWhiteSpace(program) || String.IsNullOrWhiteSpace(include)
+                        || program.Length > 40 || include.Length > 40) throw new Exception("Invalid target");
+                    payload = Json.Serialize(new { PROGNAME = program, INCLNAME = include, LINE = line, STOP_ON_Z_EXIT = stopOnZExit, INCLUDE_SOURCES = includeSources });
+                }
+                else if (action == "F8_STEPS") payload = Json.Serialize(new { STOP_ON_Z_EXIT = stopOnZExit, INCLUDE_SOURCES = includeSources });
                 Edits[0] = Com(session,"FindById",inputId);
                 Edits[0].GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,Edits[0],new object[]{payload});
                 if (((string)Com(Edits[0],"Text")).Trim() != payload) throw new Exception("Target write failed");
             }
+            var initialState = state;
             string title = ReadText(Com(session,"ActiveWindow"),"Text");
             try
             {
@@ -339,7 +357,20 @@ partial class Server
                     int observed = (int)state["REVISION"];
                     if (observed == revision+1)
                     {
-                        if (action == "F8") return new { session = id, state, recording = SaveBlock(id,state) };
+                        if (action == "F8" || action == "F8_STEPS" || action == "FLOW")
+                        {
+                            Guid recordingId = Guid.Empty;
+                            bool persistent = state.ContainsKey("RECORDING_ID") && Guid.TryParse(Convert.ToString(state["RECORDING_ID"]), out recordingId);
+                            if (!persistent) recordingId = Guid.NewGuid();
+                            var info = Com(session, "Info");
+                            if (action == "FLOW") state["FLOW_BASE"] = initialState["STACK"];
+                            return new { session = id, state, recording = SaveBlock(id,state,recordingId),
+                                recording_id = persistent ? recordingId.ToString("D") : null,
+                                program = state.ContainsKey("RECORDING_PROGRAM") ? state["RECORDING_PROGRAM"] : null,
+                                system = ReadText(info,"SystemName"), client = ReadText(info,"Client"),
+                                initial_stack = initialState["STACK"], initial_state = new { STACK = initialState["STACK"],
+                                    SOURCE = initialState["SOURCE"], SOURCE_START = initialState["SOURCE_START"] } };
+                        }
                         return new { session = id, state };
                     }
                     if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
@@ -356,7 +387,7 @@ partial class Server
         }
     }
 
-    static readonly string[] Actions = { "F5","F6","F7","F8","FAST","RUN_TO","SMD_MCP_V1" };
+    static readonly string[] Actions = { "F5","F6","F7","F8","F8_STEPS","FAST","RUN_TO","SET_BREAKPOINT","SMD_MCP_V1" };
 
     static object Dispatch(string method, Map p)
     {
@@ -380,12 +411,21 @@ partial class Server
                         session = new { type = "integer", minimum = 0, @default = 1 }
                     }}
                 }, new {
-                    name = "smd_step", description = "Advance " + ScriptName + ". F8 traces one block, saves it locally and stops on volume, limit or breakpoint, FAST continues, RUN_TO requires program, include and line. SMD_MCP_V1 refreshes. Check returned STATUS and actual STACK.",
+                    name = "flow", description = "Record one block of call stack changes in a paused ABAP debugger. Records calls and returns without variable values or line-by-line stops. Use this to build a call graph. Stops at a breakpoint, after 10,000 executed steps, or at program end. Read the returned revision and status before continuing.",
+                    inputSchema = new { type = "object", additionalProperties = false,
+                        required = new[]{"connection","session","revision"}, properties = new {
+                        connection = new { type="integer", minimum=0 }, session = new { type="integer", minimum=0 },
+                        revision = new { type="integer", minimum=1 }
+                    }}
+                }, new {
+                    name = "smd_step", description = "Advance " + ScriptName + ". F8_STEPS records positions and stack depth without reading values; use it for the initial analytical pass. Supply program, include and line together to stop and save on that line before executing it; repeat the target across blocks. Set stop_on_z_exit to true to save at the first return to SAP standard code with no application frame left. F8 records a block with values. Both save the block and stop at limit or breakpoint; F8 can also stop at the value volume limit. FAST continues. RUN_TO resumes to a target. SET_BREAKPOINT sets a source breakpoint without resuming. Both require program, include and line. SMD_MCP_V1 refreshes. Check returned STATUS and actual STACK.",
                     inputSchema = new { type = "object", additionalProperties = false,
                         required = new[]{"connection","session","revision","action"}, properties = new {
                         connection = new { type="integer", minimum=0 }, session = new { type="integer", minimum=0 },
                         revision = new { type="integer", minimum=1 }, action = new { type="string", @enum=Actions },
-                        program = new { type="string" }, include = new { type="string" }, line = new { type="integer", minimum=1 }
+                        program = new { type="string" }, include = new { type="string" }, line = new { type="integer", minimum=1 },
+                        stop_on_z_exit = new { type="boolean", description="F8_STEPS only. Stop after leaving the last application frame." },
+                        include_sources = new { type="boolean", description="F8_STEPS only. Include source from SAP Debugger when ADT is unavailable." }
                     }}
                 }, new {
                     name = "smd_start", description = "Load and start the installed " + ScriptName + " in a paused SAP ABAP Debugger, or read its existing panel. Does not issue a step or continue.",
@@ -404,17 +444,20 @@ partial class Server
                     try { return Content(Json.Serialize(Discover()), false); }
                     catch (Exception e) { return Content("Could not discover SAP GUI debuggers. " + e.GetBaseException().Message, true); }
                 }
+                bool flow = (string)p["name"] == "flow";
                 bool step = (string)p["name"] == "smd_step";
                 bool start = (string)p["name"] == "smd_start";
-                if (!start && !step && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
+                if (!start && !step && !flow && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
                 Map args = p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map();
                 if (args == null) throw new ArgumentException("Expected arguments object");
                 if (start && (!args.ContainsKey("session") || !args.ContainsKey("connection"))) throw new ArgumentException("Expected connection and session");
-                string action = step ? (string)args["action"] : null;
+                if (flow && (!args.ContainsKey("session") || !args.ContainsKey("connection") || !args.ContainsKey("revision")))
+                    throw new ArgumentException("Expected connection, session and revision");
+                string action = flow ? "FLOW" : step ? (string)args["action"] : null;
                 if (step && (!args.ContainsKey("session") || !args.ContainsKey("connection") || Array.IndexOf(Actions,action)<0))
                     throw new ArgumentException("Invalid step");
                 foreach (string key in args.Keys)
-                    if (key != "connection" && key != "session" && !(step && (key=="action" || key=="revision" || (action=="RUN_TO" && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
+                    if (key != "connection" && key != "session" && !(flow && key=="revision") && !(step && (key=="action" || key=="revision" || (action=="F8_STEPS" && (key=="stop_on_z_exit" || key=="include_sources")) || ((action=="RUN_TO" || action=="F8_STEPS" || action=="SET_BREAKPOINT") && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
                 try { return Content(Json.Serialize(Snapshot(args,action,start)), false); }
                 catch (Exception e) { return Content("Check SAP GUI, scripting and session index. " + e.GetBaseException().Message, true); }
             default: return null;
