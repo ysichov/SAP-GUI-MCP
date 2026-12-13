@@ -134,20 +134,32 @@ partial class Server
         var fields = new List<Field>();
         var labels = new Map();
         var captions = new Dictionary<Field, string>();
+        var listLabels = new Dictionary<string, string>();
         string caption = "";
         object area = Find(Com(session, "ActiveWindow"), "usr");
         if (area == null) return fields;
         foreach (object item in Walk(area))
         {
             string type = ReadText(item, "Type"), name = ReadText(item, "Name");
-            if (type == "GuiLabel") { caption = ReadText(item, "Text").Trim(); if (name != "") labels[name] = caption; continue; }
+            if (type == "GuiLabel")
+            {
+                caption = ReadText(item, "Text").Trim();
+                if (name != "") labels[name] = caption;
+                else if (caption != "")
+                {
+                    var position = Regex.Match(ReadText(item, "Id"), @"^(.*)/lbl\[\d+,(\d+)\]$");
+                    if (position.Success) listLabels[position.Groups[1].Value + "/" + position.Groups[2].Value] = caption;
+                }
+                continue;
+            }
             if (type != "GuiTextField" && type != "GuiCTextField" && type != "GuiComboBox" && type != "GuiCheckBox" && type != "GuiRadioButton") continue;
-            if (name == "") continue;
             bool changeable = ReadText(item, "Changeable") == "True";
+            if (name == "" && !changeable) continue;
             // Texts of a screen come as read-only fields too. On a selection screen their names start with %_.
             if (type == "GuiTextField" && !changeable) { caption = ReadText(item, "Text").Trim(); labels[name] = caption; }
             if (name.StartsWith("%_", StringComparison.Ordinal)) continue;
-            var field = new Field { Id = ReadText(item, "Id"), Name = name, Type = type.Substring(3), Label = "",
+            string id = ReadText(item, "Id");
+            var field = new Field { Id = id, Name = name == "" ? Local(id) : name, Type = type.Substring(3), Label = "",
                 Changeable = changeable, Required = ReadText(item, "Required") == "True" };
             if (type == "GuiCheckBox" || type == "GuiRadioButton")
             {
@@ -171,7 +183,10 @@ partial class Server
             }
             else field.Value = ReadText(item, "Text").TrimEnd();
             fields.Add(field);
-            captions[field] = caption;
+            string listLabel;
+            var positionInList = name == "" ? Regex.Match(id, @"^(.*)/\w+\[\d+,(\d+)\]$") : Match.Empty;
+            captions[field] = positionInList.Success && listLabels.TryGetValue(positionInList.Groups[1].Value + "/" + positionInList.Groups[2].Value, out listLabel)
+                ? listLabel : caption;
             caption = "";
         }
         foreach (var field in fields.Where(f => f.Label == ""))
@@ -282,7 +297,7 @@ partial class Server
         if (area != null)
         {
             object bar = Com(area, "VerticalScrollbar");
-            int maximum = Int(Com(bar, "Maximum")), page = Math.Max(1, Int(Com(bar, "PageSize"))), position = 0;
+            int maximum = Int(Com(bar, "Maximum")), page = Math.Max(1, Int(Com(bar, "PageSize"))), position = 0, start = Int(Com(bar, "Position"));
             if (maximum > 0) Put(bar, "Position", 0);
             while (true)
             {
@@ -300,6 +315,8 @@ partial class Server
                 if (maximum == 0 || first >= maximum || lines.Count >= MaxLines) break;
                 Put(Com(area, "VerticalScrollbar"), "Position", Math.Min(position, maximum));
             }
+            // Back to the page the user or sap_press had scrolled to: list_items are the items of that page.
+            if (maximum > 0) Put(Com(Com(session, "FindById", window + "/usr"), "VerticalScrollbar"), "Position", start);
             foreach (var row in lines.Take(MaxLines))
             {
                 var line = new StringBuilder();
@@ -356,6 +373,8 @@ partial class Server
         if (tabs.Count > 0) screen["tabs"] = tabs;
         if (grids.Count > 0) screen["grids"] = grids;
         if (trees.Count > 0) screen["trees"] = trees;
+        var listItems = ListItems(session);
+        if (listItems.Count > 0) screen["list_items"] = listItems;
         if (menus)
         {
             var entries = new List<object>();
@@ -364,6 +383,29 @@ partial class Server
             screen["menus"] = entries;
         }
         return screen;
+    }
+
+    // A label of a classic list has a position instead of a name.
+    static bool IsListItem(object item) { return ReadText(item, "Type") == "GuiLabel" && Regex.IsMatch(ReadText(item, "Id"), @"/lbl\[\d+,\d+\]$"); }
+
+    // The texts and icons of a classic list that are on screen now. An icon is named by its tooltip.
+    static List<object> ListItems(object session)
+    {
+        var items = new List<object>();
+        object area = Find(Com(session, "ActiveWindow"), "usr");
+        if (area == null) return items;
+        foreach (object item in Walk(area))
+        {
+            if (!IsListItem(item)) continue;
+            string text = ReadText(item, "Text").Trim(), icon = ReadText(item, "IconName"), tooltip = ReadText(item, "Tooltip").Trim();
+            if (text == "" && icon == "") continue;
+            var shown = new Map { { "id", Local(ReadText(item, "Id")) }, { "text", text } };
+            if (icon != "") shown["icon"] = icon;
+            if (tooltip != "") shown["tooltip"] = tooltip;
+            if (ReadText(item, "IsHotspot") == "True") shown["hotspot"] = true;
+            items.Add(shown);
+        }
+        return items;
     }
 
     static void Menus(object parent, string path, List<object> entries)
@@ -510,7 +552,9 @@ partial class Server
                     object target = Com(s, "FindById", button);
                     string type = ReadText(target, "Type");
                     if (type == "GuiShell" && ReadText(target, "SubType") == "Inputfield") { Com(target, "Submit"); return; }
-                    if (type != "GuiButton" && type != "GuiTab" && type != "GuiMenu") throw new Exception(button + " is not a button, a tab or a menu entry.");
+                    // F2 on the focused item is the double-click of a list, and the click of a hotspot.
+                    if (IsListItem(target)) { Com(target, "SetFocus"); Com(Com(s, "ActiveWindow"), "SendVKey", 2); return; }
+                    if (type != "GuiButton" && type != "GuiTab" && type != "GuiMenu") throw new Exception(button + " is not a button, a tab, a menu entry or a list item.");
                     Com(target, type == "GuiButton" ? "Press" : "Select");
                 }
             }, "The press");
@@ -1226,7 +1270,7 @@ partial class Server
                 { "include", Prop("string", "Include name as smd_history shows it.") },
                 { "from_line", new { type = "integer", minimum = 1 } }, { "to_line", new { type = "integer", minimum = 1 } } }, "run_id", "include") },
         new { name = "sap_sessions", description = "List the open SAP GUI windows with system, client, user and transaction.", inputSchema = Schema(new Map()) },
-        new { name = "sap_screen", description = "Read the current screen of a SAP GUI window: fields, buttons, tabs, trees, message, list or grid text.",
+        new { name = "sap_screen", description = "Read the current screen of a SAP GUI window: fields, buttons, tabs, trees, message, list or grid text. list_items are the texts and icons of a classic list on screen, for sap_press.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "menus", Prop("boolean", "true also lists the menu entries.") } }, "connection", "session") },
         new { name = "sap_grid", description = "Read rows of an ALV grid on the current screen, all columns or the named ones.",
@@ -1246,10 +1290,10 @@ partial class Server
         new { name = "sap_fill", description = "Fill fields of the current screen by name and return the screen. Saves nothing.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "values", new { type = "object", additionalProperties = true, description = "Field name to value, or field id to value where sap_screen shows an id. Choose a radio button or tick a box with \"X\"; a list takes the key of an option." } } }, "connection", "session", "values") },
-        new { name = "sap_press", description = "Press a key or a button of the current screen, open a tab or choose a menu entry, and return the next screen.",
+        new { name = "sap_press", description = "Press a key or a button of the current screen, open a tab, choose a menu entry or double-click an item of a classic list, and return the next screen.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp },
                 { "key", new { type = "integer", @enum = new[] { 0, 3, 8, 12 }, description = "0 Enter, 3 Back, 8 Execute, 12 Cancel." } },
-                { "button", Prop("string", "Id of a button, tab or menu entry from sap_screen. The id of an Inputfield submits what sap_fill entered there.") } }, "connection", "session") },
+                { "button", Prop("string", "Id of a button, tab, menu entry or list item from sap_screen. The id of an Inputfield submits what sap_fill entered there.") } }, "connection", "session") },
         new { name = "sap_transaction", description = "Start a transaction in a SAP GUI window, leaving what is open there. Unsaved input in that window is lost.",
             inputSchema = Schema(new Map { { "connection", ConnectionProp }, { "session", SessionProp }, { "code", Prop("string", "Transaction code.") } }, "connection", "session", "code") }
     };
