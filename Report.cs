@@ -505,6 +505,8 @@ partial class Server
     {
         string id;
         object session = Window(args, out id);
+        int connection = Index(args, "connection", 0);
+        var before = OpenNumbers(App(), connection, Number(id));
         if (name == "sap_fill")
         {
             object values;
@@ -565,8 +567,33 @@ partial class Server
             if (!Regex.IsMatch(code, @"^[A-Z0-9_/]{2,30}$")) throw new Exception("Invalid transaction code.");
             RoundTrip(id, s => Com(s, "StartTransaction", code), "The transaction");
         }
+        object stopped = StoppedInDebugger(id, connection, before);
+        if (stopped != null) return stopped;
         object menus;
         return Screen(Com(App(), "FindById", id), args.TryGetValue("menus", out menus) && (bool)menus);
+    }
+
+    // SAP GUI returns from a press when the debugger opens, and the pressed window stays suspended: it answers
+    // Busy only, and reading its screen would wait until the debugger lets the program go.
+    static object StoppedInDebugger(string id, int connection, HashSet<int> before)
+    {
+        object app = App();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (Busy(Com(app, "FindById", id)))
+        {
+            foreach (int n in OpenNumbers(app, connection, Number(id)).Except(before))
+            {
+                object opened = Find(app, WindowId(connection, n));
+                if (opened == null || Busy(opened)) continue;
+                try { ScriptTab(opened); } catch (Exception) { continue; }
+                return new { status = "stopped_in_debugger", connection, session = Number(id), debugger_session = n,
+                    next = "The program has stopped in the ABAP Debugger. Do not repeat the press. Attach with smd_start, session " + n + "." };
+            }
+            if (watch.Elapsed.TotalSeconds > RoundTripSeconds)
+                throw new Exception("The window " + id + " is still busy after " + RoundTripSeconds + " seconds. The program is still running or has stopped in a debugger. Check SAP GUI.");
+            Thread.Sleep(100);
+        }
+        return null;
     }
 
     /* ---------- a report run ---------- */
@@ -903,10 +930,20 @@ partial class Server
                 if (refused) { status = "selection_error"; reason = Str(message, "text"); }
                 if (step == null) { if (!refused) status = "finished"; break; }
                 // The recording is still open on the selection screen. Leaving the report ends it.
+                // The debugger can go on into SE38 itself, which then waits on its first screen: leaving that ends it.
                 press = Act(window, s => Com(s, "StartTransaction", "SE38"));
-                if (!step.Wait(RoundTripSeconds * 1000)) throw new Exception("The debugger did not end with the report.");
+                var ending = System.Diagnostics.Stopwatch.StartNew();
+                for (int free = 0; !step.Wait(100); )
+                {
+                    if (ending.Elapsed.TotalSeconds > RoundTripSeconds) throw new Exception("The debugger did not end with the report.");
+                    session = Find(app, window);
+                    free = press.Done && session != null && !Busy(session) ? free + 1 : 0;
+                    if (free < 10) continue;
+                    free = 0;
+                    press = Act(window, s => Com(s, "StartTransaction", "SE38"));
+                }
                 var last = (Map)step.Result;
-                recorder.Add(last);
+                recorder.AddLeaving(last);
                 if (Str(last, "STATUS") == "ended")
                 {
                     if (sources) run["sources"] = ReadSources(connection, debugger, Int(last["REVISION"]), recorder.Steps);
@@ -1096,6 +1133,26 @@ partial class Server
             if (trace.Length > 0) position = (Map)trace[trace.Length - 1];
         }
 
+        // The block during which this server left the report for SE38 goes on into the editor. Those stops are not the report's.
+        // The editor is known by its program; stops of anything else stay, since the block can hold code of the report too.
+        public void AddLeaving(Map state)
+        {
+            int kept = Steps.Count, cut = -1;
+            bool truncated = Truncated;
+            Add(state);
+            for (int i = Steps.Count - 1; i >= kept; i--)
+            {
+                if (Int(Steps[i]["level"]) != 1) continue;
+                if (Str(Steps[i], "program") != "RSABAPPROGRAM") break;
+                cut = i;
+            }
+            if (cut < 0) return;
+            while (cut > kept && Str(Steps[cut - 1], "program").StartsWith("CL_DYNPRO=", StringComparison.Ordinal)) cut--;
+            Steps.RemoveRange(cut, Steps.Count - cut);
+            // Values the block could not hold are the editor's only when nothing else is left of it.
+            if (cut == kept) Truncated = truncated;
+        }
+
         Frame Enter(Map stop, int activation)
         {
             int level = Int(stop["STACKLEVEL"]);
@@ -1146,15 +1203,24 @@ partial class Server
             list.Add(new Map { { "name", name }, { "from", from }, { "deleted", deleted }, { "rows", added.Select(Row).ToList() }, { "count", updated.Count } });
         }
 
-        // A row arrives as cells with names relative to it, such as "-AMOUNT". A row without fields is one unnamed cell.
+        // A row arrives as {"FIELD": value} with names relative to it, an elementary line as its value alone. A field that is a
+        // table holds the array of its rows; what could not be read is {"#ISSUE": why}. Rows as cells with names and types come
+        // from an older Smart Debugger script and are refused.
         static object Row(string json)
         {
-            var cells = ((object[])Json.DeserializeObject(json)).Cast<Map>().ToList();
-            if (cells.Count == 1 && Str(cells[0], "NAME") == "") return Str(cells[0], "VALUE");
-            var row = new Map();
-            // The row itself comes as a cell without a name or a value before its fields.
-            foreach (Map cell in cells.Where(c => Str(c, "NAME") != "")) row[Str(cell, "NAME").TrimStart('-')] = Str(cell, "ISSUE") == "" ? Str(cell, "VALUE") : "<" + Str(cell, "ISSUE") + ">";
-            return row;
+            object row = Json.DeserializeObject(json);
+            if (row is object[]) throw new Exception("The table rows come in the format of an older " + ScriptName + ". Install the current version.");
+            return Cell(row);
+        }
+
+        static object Cell(object value)
+        {
+            var items = value as object[];
+            if (items != null) return items.Select(Cell).ToList();
+            var fields = value as Map;
+            if (fields == null) return value;
+            if (fields.ContainsKey("#ISSUE")) return "<" + Str(fields, "#ISSUE") + ">";
+            return fields.ToDictionary(f => f.Key, f => Cell(f.Value));
         }
     }
 
