@@ -724,6 +724,32 @@ partial class Server
         return (Map)answer.state;
     }
 
+    // The script refuses a bad profile in MESSAGE and leaves out the fields it does not know without a word. A run must not
+    // go on with less than was asked for.
+    static Map SetProfile(int connection, int number, Map profile)
+    {
+        // On a thread of its own, as every step: this one must hold no object of the debugger window (see StepLeavingLists).
+        var set = new Background(() => {
+            dynamic answer = Snapshot(new Map { { "connection", connection }, { "session", number }, { "in_run", true }, { "profile", profile } }, "PROFILE", false);
+            return (Map)answer.state;
+        });
+        if (!set.Wait(RoundTripSeconds * 1000)) throw new Exception("Setting the profile took longer than " + RoundTripSeconds + " seconds.");
+        var state = (Map)set.Result;
+        string problem = ProfileProblem(profile, Str(state, "PROFILE"), Str(state, "MESSAGE"));
+        if (problem != null) throw new Exception(problem + " Nothing was recorded. The report waits in the debugger: end it in SAP GUI.");
+        return state;
+    }
+
+    static string ProfileProblem(Map profile, string active, string message)
+    {
+        if (!active.StartsWith("profile:", StringComparison.Ordinal))
+            return "Smart Debugger did not take the profile" + (message == "" ? "." : ": " + message + ".");
+        object wanted;
+        if (profile.TryGetValue("form_globals", out wanted) && wanted is bool && (bool)wanted && !active.Contains("globals read in FORM"))
+            return "The installed " + ScriptName + " does not know form_globals. Update it in SAP.";
+        return null;
+    }
+
     static object RunReport(Map args, Map meta)
     {
         string program = Str(args, "program").Trim().ToUpperInvariant();
@@ -733,13 +759,15 @@ partial class Server
         if (selection == null) throw new Exception("selection must map field names to values.");
         var lines = args.TryGetValue("breakpoints", out given) ? ((IEnumerable)given).Cast<object>().Select(Int).Distinct().ToList() : new List<int>();
         bool sources = args.TryGetValue("sources", out given) && (bool)given;
+        if (args.TryGetValue("profile", out given) && !(given is Map)) throw new Exception("profile must be an object, as in smd_profile.");
+        var profile = given as Map;
         int connection = Index(args, "connection", 0);
         object app = App();
         if (!args.ContainsKey("connection") && Int(Com(Com(app, "Connections"), "Count")) > 1)
             throw new Exception("Several SAP systems are open. Call sap_sessions and give connection.");
         string window = OwnWindow(connection);
         object answer;
-        try { answer = InWindow(app, window, connection, program, args, selection, lines, sources, meta); }
+        try { answer = InWindow(app, window, connection, program, args, selection, lines, sources, profile, meta); }
         catch (Exception)
         {
             object failed = Find(app, window);
@@ -777,7 +805,7 @@ partial class Server
         }
     }
 
-    static object InWindow(object app, string window, int connection, string program, Map args, Map selection, List<int> lines, bool sources, Map meta)
+    static object InWindow(object app, string window, int connection, string program, Map args, Map selection, List<int> lines, bool sources, Map profile, Map meta)
     {
         object given;
         if (args.TryGetValue("screen_only", out given) && (bool)given)
@@ -788,7 +816,7 @@ partial class Server
         }
 
         var own = lines.Count > 0 ? Breakpoints(window, program, lines, true) : new List<int>();
-        try { return Recorded(app, window, connection, program, selection, lines, sources, meta); }
+        try { return Recorded(app, window, connection, program, selection, lines, sources, profile, meta); }
         finally
         {
             object session = Find(app, window);
@@ -796,7 +824,7 @@ partial class Server
         }
     }
 
-    static object Recorded(object app, string window, int connection, string program, Map selection, List<int> lines, bool sources, Map meta)
+    static object Recorded(object app, string window, int connection, string program, Map selection, List<int> lines, bool sources, Map profile, Map meta)
     {
         bool waitingForSelection = lines.Count > 0 && selection.Count == 0;
         if (!waitingForSelection) OpenSelection(window, program);
@@ -864,6 +892,11 @@ partial class Server
                 if (debugger >= 0)
                 {
                     var start = PanelState(connection, debugger, "START", 0);
+                    if (profile != null)
+                    {
+                        start = SetProfile(connection, debugger, profile);
+                        run["profile"] = Str(start, "PROFILE");
+                    }
                     recorder.Start(start);
                     notify("ABAP debugger attached. Waiting for the first trace block.");
                     progress.Restart();
@@ -1006,6 +1039,51 @@ partial class Server
         run.Remove("sources");
         run["recorded_steps"] = recorder.Steps.Count;
         return run;
+    }
+
+    /* Runs one step of the debugger and waits for it. A program that writes a classic list waits on it,
+       and the debugger with it, until Back is pressed in the program's window: of the windows on the debugger's connection
+       that ran ABAP when the step began, one list each is left that way and returned. A screen with input fields or a dialog
+       waits for the user. As on macOS (gui.js releaseList).
+       The whole step runs on a thread of its own, and this one must hold no object of the debugger window: .NET would
+       send the calls of the step to the thread that holds it, and the windows could not be read meanwhile. */
+    static object StepLeavingLists(Map args, string action)
+    {
+        int connection = Index(args, "connection", 0), debugger = Index(args, "session", 1);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        object app = App();
+        // The id is built, not read: a suspended window answers Busy only.
+        var running = OpenNumbers(app, connection, debugger).Select(n => WindowId(connection, n)).Where(id => Busy(Find(app, id))).ToList();
+        var free = running.ToDictionary(id => id, id => 0);
+        var released = new List<object>();
+        args["lists"] = released;
+        var step = new Background(() => Snapshot(args, action, false));
+        for (int waited = 0; !step.Wait(200); waited++)
+        {
+            if (waited < 10) continue;
+            foreach (string id in running.ToArray())
+            {
+                try
+                {
+                    object session = Find(app, id);
+                    if (session == null) { running.Remove(id); continue; }
+                    free[id] = Busy(session) ? 0 : free[id] + 1;
+                    // Three free looks in a row: SAP waits for the user.
+                    if (free[id] < 3) continue;
+                    free[id] = 0;
+                    if (ReadText(Com(session, "ActiveWindow"), "Type") != "GuiMainWindow" || InputFields(session).Count > 0) continue;
+                    string text = OutputText(session);
+                    if (text == "") continue;
+                    running.Remove(id);
+                    lock (released) released.Add(new { window = id, text });
+                    // Not waited for: Back returns only when the program stops again.
+                    Act(id, s => Com(Com(s, "FindById", "wnd[0]"), "SendVKey", 3));
+                }
+                catch (Exception) { free[id] = 0; } // The window changed while it was read: it is looked at again.
+            }
+        }
+        return step.Result;
     }
 
     static Background Step(int connection, int number, string action, int revision)
@@ -1322,7 +1400,8 @@ partial class Server
                 { "screen_only", Prop("boolean", "Return the selection screen fields without running the report.") },
                 { "selection", new { type = "object", additionalProperties = true, description = "Field name to value, as screen_only names them. Choose a radio button or tick a box with \"X\". A range is NAME-LOW and NAME-HIGH. Fields left out keep their defaults." } },
                 { "breakpoints", new { type = "array", items = new { type = "integer", minimum = 1 }, description = "Lines of the report's own source where recording may start. They are set in SE38 and removed after the run. Without them recording starts at the first statement." } },
-                { "sources", Prop("boolean", "true also records the source of every include the run went through. Use it only when the system cannot be read through ADT. Read it with smd_source.") }
+                { "sources", Prop("boolean", "true also records the source of every include the run went through. Use it only when the system cannot be read through ADT. Read it with smd_source.") },
+                { "profile", new { type = "object", additionalProperties = true, description = "What the run records, as in smd_profile: record, skip, skip_events, depth, skip_rfc, table_rows, variables and form_globals. form_globals true also reads the global variables inside FORM routines, so a change is attributed to the line of the FORM that made it; the recording gets larger. Without a profile everything is recorded, globals only in event blocks." } }
             }, "program") },
         new { name = "smd_history", description = "Read the recorded steps of a sap_run_report run: the path through the code and every changed value with the line that changed it. Filter by variable to follow one value, or by object and line to see each time a line was reached.",
             inputSchema = Schema(new Map {
@@ -1365,7 +1444,7 @@ partial class Server
     };
 
     static readonly Dictionary<string, string[]> ScreenArguments = new Dictionary<string, string[]> {
-        { "sap_run_report", new[] { "program", "connection", "screen_only", "selection", "breakpoints", "sources" } },
+        { "sap_run_report", new[] { "program", "connection", "screen_only", "selection", "breakpoints", "sources", "profile" } },
         { "smd_history", new[] { "run_id", "from_step", "limit", "variable", "object", "line" } },
         { "smd_source", new[] { "run_id", "include", "from_line", "to_line" } },
         { "sap_sessions", new string[0] }, { "sap_screen", new[] { "connection", "session", "menus" } },

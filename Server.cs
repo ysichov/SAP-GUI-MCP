@@ -203,6 +203,7 @@ partial class Server
                 {
                     if (panel.Bar != null) throw new Exception("Multiple MCP panels");
                     panel.Bar = item;
+                    panel.Profile = buttons.Contains("PROFILE");
                 }
                 toolbar |= buttons.Contains("CPYCTX") && buttons.Contains("EXPCTX");
             }
@@ -228,6 +229,7 @@ partial class Server
     class Panel
     {
         public object Bar;
+        public bool Profile;
         public List<object> Edits = new List<object>();
 
         // MCP_PAGE rotates the immutable UTF-8 buffer without advancing ABAP.
@@ -302,6 +304,20 @@ partial class Server
             catch (Exception) { return false; }
         }
 
+        // .NET writes < > & ' as \u escapes, which older /UI2/CL_JSON releases do not read back.
+        internal static string PlainJson(object value)
+        {
+            return System.Text.RegularExpressions.Regex.Replace(Json.Serialize(value), @"(?<!\\)((?:\\\\)*)\\u00(3c|3e|26|27)",
+                m => m.Groups[1].Value + (char)Convert.ToInt32(m.Groups[2].Value,16));
+        }
+
+        void WriteRequest(object session, string inputId, string payload)
+        {
+            Edits[0] = Com(session,"FindById",inputId);
+            Edits[0].GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,Edits[0],new object[]{payload});
+            if (((string)Com(Edits[0],"Text")).Trim() != payload) throw new Exception("Request write failed");
+        }
+
         public object Execute(object session, string id, Map args, string action)
         {
             if (Edits.Count != 2) throw new Exception("Expected request and snapshot TextEdit controls");
@@ -311,7 +327,8 @@ partial class Server
             string inputId = (string)Com(Edits[0],"Id");
             var state = Read(session,outputId,barId);
             if (action == null) return new { session = id, state };
-            int revision = Index(args,"revision",-1);
+            // A profile moves nothing, so it goes to whatever state the panel is in now.
+            int revision = action == "PROFILE" ? (int)state["REVISION"] : Index(args,"revision",-1);
             if (revision < 1 || (int)state["REVISION"] != revision)
                 throw new Exception("Stale snapshot. Read smd_state again.");
             if ((string)state["STATUS"] != "stopped" && action != "SMD_MCP_V1")
@@ -321,6 +338,11 @@ partial class Server
                 throw new Exception("Update the Smart Debugger script in SAP before recording flow.");
             if (action == "SET_BREAKPOINT" && !state.ContainsKey("BREAKPOINT_SUPPORTED"))
                 throw new Exception("Update the Smart Debugger script in SAP before setting a breakpoint.");
+            if (action == "PROFILE")
+            {
+                if (!Profile) throw new Exception("Update the Smart Debugger script in SAP before using a recording profile.");
+                WriteRequest(session,inputId,args["profile"] == null ? "OFF" : PlainJson(args["profile"]));
+            }
             if (action == "RUN_TO" || action == "F8_STEPS" || action == "SET_BREAKPOINT")
             {
                 string payload = "";
@@ -341,14 +363,19 @@ partial class Server
                     payload = Json.Serialize(new { PROGNAME = program, INCLNAME = include, LINE = line, STOP_ON_Z_EXIT = stopOnZExit, INCLUDE_SOURCES = includeSources });
                 }
                 else if (action == "F8_STEPS") payload = Json.Serialize(new { STOP_ON_Z_EXIT = stopOnZExit, INCLUDE_SOURCES = includeSources });
-                Edits[0] = Com(session,"FindById",inputId);
-                Edits[0].GetType().InvokeMember("Text",System.Reflection.BindingFlags.SetProperty,null,Edits[0],new object[]{payload});
-                if (((string)Com(Edits[0],"Text")).Trim() != payload) throw new Exception("Target write failed");
+                WriteRequest(session,inputId,payload);
             }
             var initialState = state;
             string title = ReadText(Com(session,"ActiveWindow"),"Text");
+            // The lists StepLeavingLists left while the step ran, read when it has ended: the press itself returns earlier.
+            Func<object[]> lists = () => {
+                if (!args.ContainsKey("lists")) return new object[0];
+                var left = (List<object>)args["lists"];
+                lock (left) return left.ToArray();
+            };
             try
             {
+                // sap_run_report leaves the lists of its own run itself.
                 Com(Com(session,"FindById",barId),"PressButton",action);
                 for (int i=0; i<50; i++)
                 {
@@ -364,14 +391,14 @@ partial class Server
                             if (!persistent) recordingId = Guid.NewGuid();
                             var info = Com(session, "Info");
                             if (action == "FLOW") state["FLOW_BASE"] = initialState["STACK"];
-                            return new { session = id, state, recording = SaveBlock(id,state,recordingId),
+                            return new { session = id, state, program_output = lists(), recording = SaveBlock(id,state,recordingId),
                                 recording_id = persistent ? recordingId.ToString("D") : null,
                                 program = state.ContainsKey("RECORDING_PROGRAM") ? state["RECORDING_PROGRAM"] : null,
                                 system = ReadText(info,"SystemName"), client = ReadText(info,"Client"),
                                 initial_stack = initialState["STACK"], initial_state = new { STACK = initialState["STACK"],
                                     SOURCE = initialState["SOURCE"], SOURCE_START = initialState["SOURCE_START"] } };
                         }
-                        return new { session = id, state };
+                        return new { session = id, state, program_output = lists() };
                     }
                     if (observed != revision) throw new Exception("Unexpected revision. Read smd_state.");
                     System.Threading.Thread.Sleep(100);
@@ -381,7 +408,7 @@ partial class Server
             {
                 if (!DebuggerClosed(session,title)) throw;
                 return new { session = id, status = "debugger_closed", final_snapshot_available = false,
-                    last_observed_state = state };
+                    last_observed_state = state, program_output = lists() };
             }
             throw new Exception("No new revision. Check smd_state before retrying.");
         }
@@ -432,6 +459,12 @@ partial class Server
                     inputSchema = new { type="object", additionalProperties=false, required=new[]{"connection","session"}, properties=new {
                         connection=new { type="integer", minimum=0 }, session=new { type="integer", minimum=0 }
                     }}
+                }, new {
+                    name = "smd_profile", description = "Set the recording profile of " + ScriptName + " for the rest of the session, or switch it off with profile null. The profile says what later steps record: record and skip (masks of programs, classes and routines), skip_events, depth, skip_rfc, table_rows, variables and form_globals (globals are read in FORM routines too). Attach with smd_start first. Moves nothing; the answer has a new revision and the active profile in PROFILE.",
+                    inputSchema = new { type="object", additionalProperties=false, required=new[]{"connection","session","profile"}, properties=new {
+                        connection=new { type="integer", minimum=0 }, session=new { type="integer", minimum=0 },
+                        profile=new { type=new[]{"object","null"}, additionalProperties=true }
+                    }}
                 }})) };
             case "tools/call":
                 if (ScreenArguments.ContainsKey((string)p["name"]))
@@ -447,18 +480,23 @@ partial class Server
                 bool flow = (string)p["name"] == "flow";
                 bool step = (string)p["name"] == "smd_step";
                 bool start = (string)p["name"] == "smd_start";
-                if (!start && !step && !flow && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
+                bool profile = (string)p["name"] == "smd_profile";
+                if (!start && !step && !flow && !profile && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
                 Map args = p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map();
                 if (args == null) throw new ArgumentException("Expected arguments object");
-                if (start && (!args.ContainsKey("session") || !args.ContainsKey("connection"))) throw new ArgumentException("Expected connection and session");
+                if ((start || profile) && (!args.ContainsKey("session") || !args.ContainsKey("connection"))) throw new ArgumentException("Expected connection and session");
                 if (flow && (!args.ContainsKey("session") || !args.ContainsKey("connection") || !args.ContainsKey("revision")))
                     throw new ArgumentException("Expected connection, session and revision");
-                string action = flow ? "FLOW" : step ? (string)args["action"] : null;
+                if (profile && (!args.ContainsKey("profile") || args["profile"] != null && !(args["profile"] is Map)))
+                    throw new ArgumentException("Expected profile, an object or null");
+                string action = flow ? "FLOW" : profile ? "PROFILE" : step ? (string)args["action"] : null;
                 if (step && (!args.ContainsKey("session") || !args.ContainsKey("connection") || Array.IndexOf(Actions,action)<0))
                     throw new ArgumentException("Invalid step");
                 foreach (string key in args.Keys)
-                    if (key != "connection" && key != "session" && !(flow && key=="revision") && !(step && (key=="action" || key=="revision" || (action=="F8_STEPS" && (key=="stop_on_z_exit" || key=="include_sources")) || ((action=="RUN_TO" || action=="F8_STEPS" || action=="SET_BREAKPOINT") && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
-                try { return Content(Json.Serialize(Snapshot(args,action,start)), false); }
+                    if (key != "connection" && key != "session" && !(flow && key=="revision") && !(profile && key=="profile") && !(step && (key=="action" || key=="revision" || (action=="F8_STEPS" && (key=="stop_on_z_exit" || key=="include_sources")) || ((action=="RUN_TO" || action=="F8_STEPS" || action=="SET_BREAKPOINT") && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
+                // Only a step lets the program run on, and so show a list.
+                bool moves = step && action != "SMD_MCP_V1" && action != "SET_BREAKPOINT" || flow;
+                try { return Content(Json.Serialize(moves ? StepLeavingLists(args,action) : Snapshot(args,action,start)), false); }
                 catch (Exception e) { return Content("Check SAP GUI, scripting and session index. " + e.GetBaseException().Message, true); }
             default: return null;
         }
