@@ -141,3 +141,14 @@ Tables show the rows on screen; they cannot be scrolled.
 Pause the program in the SAP GUI ABAP Debugger. Call `smd_start` with explicit zero-based indices, for example `{"connection":0,"session":1}`. It loads the script from the SAP database, Z_SMART_DEBUGGER_MCP unless `SMD_MCP_SCRIPT` names another, in direct mode or returns the existing MCP snapshot. It leaves other scripts and unexpected dialogs for the user. Verify the program and line before stepping.
 
 Starting the script does not set a breakpoint. For a bounded trace set a source breakpoint first. Without one, F8 Trace may reach program end or a volume or step limit. FAST may run to completion.
+
+## Publish a release
+
+Executables are not stored in the repository. Push a version tag, and GitHub Actions builds `sap-gui-mcp.exe` from the sources, runs the offline tests and publishes the file with its SHA-256 in [Releases](https://github.com/ysichov/SAP-GUI-MCP/releases):
+
+```powershell
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+Push the commits first, then the tag separately. The executable is not signed, so corporate endpoint protection may block it; get it approved by your security team before you run it.
