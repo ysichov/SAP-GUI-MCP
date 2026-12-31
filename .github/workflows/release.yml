@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: ./build.ps1
+      - name: Test
+        run: |
+          ./test.ps1
+          ./test-pages.ps1
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash sap-gui-mcp.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notes = "Built from $env:GITHUB_SHA by GitHub Actions. Needs 64-bit Windows with .NET Framework 4.8. The file is not signed.`n`nSHA-256 of sap-gui-mcp.exe: $hash"
+          gh release create $env:GITHUB_REF_NAME sap-gui-mcp.exe --verify-tag --title $env:GITHUB_REF_NAME --notes $notes
+          if ($LASTEXITCODE) { throw "Release failed" }
