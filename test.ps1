@@ -1,5 +1,7 @@
 param([string]$Executable = (Join-Path $PSScriptRoot "sap-gui-mcp.exe"))
 $ErrorActionPreference = "Stop"
+# Windows PowerShell sends a BOM to the server when the console input is UTF-8.
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 $requests = @(
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'
   '{"jsonrpc":"2.0","method":"notifications/initialized"}'
