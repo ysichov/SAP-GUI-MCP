@@ -204,6 +204,7 @@ partial class Server
                     if (panel.Bar != null) throw new Exception("Multiple MCP panels");
                     panel.Bar = item;
                     panel.Profile = buttons.Contains("PROFILE");
+                    panel.Path = buttons.Contains("PATH_RECORD");
                 }
                 toolbar |= buttons.Contains("CPYCTX") && buttons.Contains("EXPCTX");
             }
@@ -230,6 +231,7 @@ partial class Server
     {
         public object Bar;
         public bool Profile;
+        public bool Path;
         public List<object> Edits = new List<object>();
 
         // MCP_PAGE rotates the immutable UTF-8 buffer without advancing ABAP.
@@ -289,6 +291,30 @@ partial class Server
             return path;
         }
 
+        // The path of a value with the right run's values. One file for a debugger session, kept until its next record.
+        static string PathFile(Map args)
+        {
+            string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SAP-GUI-MCP","paths");
+            System.IO.Directory.CreateDirectory(dir);
+            return System.IO.Path.Combine(dir, "path-" + Index(args,"connection",0) + "-" + Index(args,"session",1) + ".txt");
+        }
+
+        // The request field takes the lines as one JSON array: a text of its own lines would come back with other line ends.
+        static string PathRequest(Map args, string action)
+        {
+            string text = action == "PATH_RECORD" ? (string)args["path"] : ReadPath((string)args["path_file"]);
+            return PlainJson(text.Replace("\r\n","\n").Split(new[]{'\n'}, StringSplitOptions.RemoveEmptyEntries));
+        }
+
+        static string ReadPath(string file)
+        {
+            string full = System.IO.Path.GetFullPath(file), dir = System.IO.Path.GetDirectoryName(PathFile(new Map()));
+            if (!String.Equals(System.IO.Path.GetDirectoryName(full), dir, StringComparison.OrdinalIgnoreCase) || !System.IO.File.Exists(full))
+                throw new Exception("path_file is the one of a record answer.");
+            return System.IO.File.ReadAllText(full, new UTF8Encoding(false));
+        }
+
         static bool DebuggerClosed(object session, string previousTitle)
         {
             try
@@ -343,6 +369,9 @@ partial class Server
                 if (!Profile) throw new Exception("Update the Smart Debugger script in SAP before using a recording profile.");
                 WriteRequest(session,inputId,args["profile"] == null ? "OFF" : PlainJson(args["profile"]));
             }
+            bool path = action.StartsWith("PATH_", StringComparison.Ordinal);
+            if (path && !Path) throw new Exception("Update the Smart Debugger script in SAP before searching along a path.");
+            if (path && action != "PATH_NEXT") WriteRequest(session,inputId,PathRequest(args,action));
             if (action == "RUN_TO" || action == "F8_STEPS" || action == "SET_BREAKPOINT")
             {
                 string payload = "";
@@ -384,14 +413,23 @@ partial class Server
                     int observed = (int)state["REVISION"];
                     if (observed == revision+1)
                     {
-                        if (action == "F8" || action == "F8_STEPS" || action == "FLOW")
+                        string pathFile = null;
+                        if (action == "PATH_RECORD" && Convert.ToString(state["REASON"]) == "path_recorded")
+                        {
+                            // The values go to the file; the answer names it instead of repeating them.
+                            var walk = (Map)state["PATH"];
+                            pathFile = PathFile(args);
+                            System.IO.File.WriteAllLines(pathFile, Array.ConvertAll((object[])walk["TEXT"], Convert.ToString), new UTF8Encoding(false));
+                            walk.Remove("TEXT");
+                        }
+                        if (action == "F8" || action == "F8_STEPS" || action == "FLOW" || path)
                         {
                             Guid recordingId = Guid.Empty;
                             bool persistent = state.ContainsKey("RECORDING_ID") && Guid.TryParse(Convert.ToString(state["RECORDING_ID"]), out recordingId);
                             if (!persistent) recordingId = Guid.NewGuid();
                             var info = Com(session, "Info");
                             if (action == "FLOW") state["FLOW_BASE"] = initialState["STACK"];
-                            return new { session = id, state, program_output = lists(), recording = SaveBlock(id,state,recordingId),
+                            return new { session = id, state, path_file = pathFile, program_output = lists(), recording = SaveBlock(id,state,recordingId),
                                 recording_id = persistent ? recordingId.ToString("D") : null,
                                 program = state.ContainsKey("RECORDING_PROGRAM") ? state["RECORDING_PROGRAM"] : null,
                                 system = ReadText(info,"SystemName"), client = ReadText(info,"Client"),
@@ -414,6 +452,7 @@ partial class Server
         }
     }
 
+    static readonly string[] PathActions = { "record","search","next" };
     static readonly string[] Actions = { "F5","F6","F7","F8","F8_STEPS","FAST","RUN_TO","SET_BREAKPOINT","SMD_MCP_V1" };
 
     static object Dispatch(string method, Map p)
@@ -465,6 +504,14 @@ partial class Server
                         connection=new { type="integer", minimum=0 }, session=new { type="integer", minimum=0 },
                         profile=new { type=new[]{"object","null"}, additionalProperties=true }
                     }}
+                }, new {
+                    name = "smd_path", description = "Find the cause of a wrong value along its path. Needs a program run with the right result and one with the wrong one, each stopped in the block that calculates the value and attached with smd_start. record: in the right run, give path, the text (smd-path/1) that VERTEX Smart Debugger copies with Copy path for Smart Debugger; the program runs to the last statement of the path in this block and the answer has path_file, kept until the next record in that session. search: in the wrong run, give that path_file; Smart Debugger compares every call of the path, goes into the one whose result differs and stops behind the statement that makes the difference. next: the difference it stopped at is as it should be (for example another order number); it goes on to the next one. Every stop is recorded with its values. search and next change variables back and run calls a second time, so what a call writes to the database or sends happens twice: use them only after the user agreed to that. PATH.REASONING of the answer explains, step by step, what was compared and what follows; REASON is path_found (at a difference; decide with the user whether it is the cause or expected), path_parted (the runs took different ways), path_nothing, path_recorded, path_limit or path_error.",
+                    inputSchema = new { type="object", additionalProperties=false, required=new[]{"connection","session","revision","action"}, properties=new {
+                        connection=new { type="integer", minimum=0 }, session=new { type="integer", minimum=0 },
+                        revision=new { type="integer", minimum=1 }, action=new { type="string", @enum=PathActions },
+                        path=new { type="string", description="record only: the smd-path/1 text." },
+                        path_file=new { type="string", description="search only: path_file of the record answer." }
+                    }}
                 }})) };
             case "tools/call":
                 if (ScreenArguments.ContainsKey((string)p["name"]))
@@ -481,7 +528,8 @@ partial class Server
                 bool step = (string)p["name"] == "smd_step";
                 bool start = (string)p["name"] == "smd_start";
                 bool profile = (string)p["name"] == "smd_profile";
-                if (!start && !step && !flow && !profile && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
+                bool path = (string)p["name"] == "smd_path";
+                if (!start && !step && !flow && !profile && !path && (string)p["name"] != "smd_state") throw new ArgumentException("Unknown tool");
                 Map args = p.ContainsKey("arguments") ? (Map)p["arguments"] : new Map();
                 if (args == null) throw new ArgumentException("Expected arguments object");
                 if ((start || profile) && (!args.ContainsKey("session") || !args.ContainsKey("connection"))) throw new ArgumentException("Expected connection and session");
@@ -489,13 +537,17 @@ partial class Server
                     throw new ArgumentException("Expected connection, session and revision");
                 if (profile && (!args.ContainsKey("profile") || args["profile"] != null && !(args["profile"] is Map)))
                     throw new ArgumentException("Expected profile, an object or null");
-                string action = flow ? "FLOW" : profile ? "PROFILE" : step ? (string)args["action"] : null;
+                string asked = path && args.ContainsKey("action") ? args["action"] as string : null;
+                if (path && (!args.ContainsKey("session") || !args.ContainsKey("connection") || !args.ContainsKey("revision") || Array.IndexOf(PathActions,asked)<0
+                    || (asked == "record") != (args.ContainsKey("path") && args["path"] is string) || (asked == "search") != (args.ContainsKey("path_file") && args["path_file"] is string)))
+                    throw new ArgumentException("Expected connection, session, revision and action, path with record and path_file with search");
+                string action = path ? "PATH_" + asked.ToUpperInvariant() : flow ? "FLOW" : profile ? "PROFILE" : step ? (string)args["action"] : null;
                 if (step && (!args.ContainsKey("session") || !args.ContainsKey("connection") || Array.IndexOf(Actions,action)<0))
                     throw new ArgumentException("Invalid step");
                 foreach (string key in args.Keys)
-                    if (key != "connection" && key != "session" && !(flow && key=="revision") && !(profile && key=="profile") && !(step && (key=="action" || key=="revision" || (action=="F8_STEPS" && (key=="stop_on_z_exit" || key=="include_sources")) || ((action=="RUN_TO" || action=="F8_STEPS" || action=="SET_BREAKPOINT") && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
+                    if (key != "connection" && key != "session" && !(flow && key=="revision") && !(profile && key=="profile") && !(path && (key=="revision" || key=="action" || key=="path" || key=="path_file")) && !(step && (key=="action" || key=="revision" || (action=="F8_STEPS" && (key=="stop_on_z_exit" || key=="include_sources")) || ((action=="RUN_TO" || action=="F8_STEPS" || action=="SET_BREAKPOINT") && (key=="program" || key=="include" || key=="line"))))) throw new ArgumentException("Unknown argument");
                 // Only a step lets the program run on, and so show a list.
-                bool moves = step && action != "SMD_MCP_V1" && action != "SET_BREAKPOINT" || flow;
+                bool moves = step && action != "SMD_MCP_V1" && action != "SET_BREAKPOINT" || flow || path;
                 try { return Content(Json.Serialize(moves ? StepLeavingLists(args,action) : Snapshot(args,action,start)), false); }
                 catch (Exception e) { return Content("Check SAP GUI, scripting and session index. " + e.GetBaseException().Message, true); }
             default: return null;
